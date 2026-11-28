@@ -1,0 +1,519 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+
+from schemathesis.cli.commands.run.filters import describe_filter
+from schemathesis.config import ProjectConfig, SchemathesisWarning, WarningsConfig
+from schemathesis.core import SpecificationFeature
+from schemathesis.core.errors import RefResolutionError
+from schemathesis.core.parameters import ParameterLocation
+from schemathesis.core.statistic import ApiStatistic
+from schemathesis.core.transport import CallOutcome, StatusClass
+from schemathesis.engine import Status, events
+from schemathesis.engine.recorder import RecordedScenario
+from schemathesis.engine.run import UNIT_PHASES, PhaseName
+from schemathesis.engine.run.outcomes import aggregate_status_codes, is_positive, positive_call_outcomes
+from schemathesis.engine.summary import ValidRate, WarningData
+from schemathesis.generation.meta import CoveragePhaseData, CoverageScenario
+from schemathesis.generation.modes import GenerationMode
+
+if TYPE_CHECKING:
+    from schemathesis.cli.context import BaseExecutionContext
+    from schemathesis.core.schema_analysis import SchemaWarning
+    from schemathesis.schemas import APIOperation, BaseSchema
+
+
+@dataclass(slots=True)
+class StatusCodeStatistic:
+    """Statistics about response status codes in a scenario."""
+
+    counts: dict[int, int]
+    total: int
+    classify_status: Callable[[int], StatusClass]
+
+    @classmethod
+    def from_recorder(
+        cls, recorder: RecordedScenario, classify_status: Callable[[int], StatusClass], *, positive_only: bool = False
+    ) -> StatusCodeStatistic:
+        counts = aggregate_status_codes(recorder, classify_status, positive_only=positive_only)
+        return cls(counts=counts, total=sum(counts.values()), classify_status=classify_status)
+
+    def add(self, other: StatusCodeStatistic) -> None:
+        for code, count in other.counts.items():
+            self.counts[code] = self.counts.get(code, 0) + count
+        self.total += other.total
+
+    def ratio_for(self, status_class: StatusClass) -> float:
+        if self.total == 0:
+            return 0.0
+        return self._count(status_class) / self.total
+
+    def codes_of(self, status_class: StatusClass) -> list[int]:
+        return [code for code in self.counts if self.classify_status(code) is status_class]
+
+    def _count(self, *status_classes: StatusClass) -> int:
+        return sum(count for code, count in self.counts.items() if self.classify_status(code) in status_classes)
+
+    def _get_4xx_breakdown(self) -> tuple[int, int, int]:
+        """Count (not found, other, total) client errors, leaving out auth, conflict and rate-limit responses."""
+        count_404 = self._count(StatusClass.NOT_FOUND)
+        count_other_4xx = self._count(StatusClass.CLIENT_ERROR, StatusClass.METHOD_NOT_ALLOWED)
+        total_4xx = count_404 + count_other_4xx
+        return count_404, count_other_4xx, total_4xx
+
+    def _is_only_4xx_responses(self) -> bool:
+        """Whether all responses are client errors, internal server errors aside."""
+        classes = {self.classify_status(code) for code in self.counts}
+        return all(status_class.is_client_error for status_class in classes - {StatusClass.INTERNAL_ERROR})
+
+    def _can_warn_about_4xx(self) -> bool:
+        if self.total == 0:
+            return False
+        classes = {self.classify_status(code) for code in self.counts}
+        if classes <= {StatusClass.UNAUTHENTICATED, StatusClass.FORBIDDEN, StatusClass.INTERNAL_ERROR}:
+            return False
+        return self._is_only_4xx_responses()
+
+    def should_warn_about_missing_test_data(self) -> bool:
+        """Whether 404 responses are significant enough to warn about missing test data."""
+        if not self._can_warn_about_4xx():
+            return False
+
+        count_404, _, total_4xx = self._get_4xx_breakdown()
+
+        if total_4xx == 0:
+            return False
+
+        return (count_404 / total_4xx) >= OTHER_CLIENT_ERRORS_THRESHOLD
+
+    def should_warn_about_validation_mismatch(self) -> bool:
+        """Whether 400/422 responses are significant enough to warn about a validation mismatch."""
+        if not self._can_warn_about_4xx():
+            return False
+
+        _, count_other_4xx, total_4xx = self._get_4xx_breakdown()
+
+        if total_4xx == 0:
+            return False
+
+        return (count_other_4xx / total_4xx) >= OTHER_CLIENT_ERRORS_THRESHOLD
+
+
+@dataclass(slots=True)
+class PhaseResponses:
+    """Responses to an operation's positive cases across every scenario a phase tested it in."""
+
+    operation: APIOperation | None
+    warnings: WarningsConfig
+    positive: StatusCodeStatistic
+    generated_positive: bool = False
+    accepted: bool = False
+    failed: bool = False
+
+    @property
+    def all_positive_are_rejected(self) -> bool:
+        return self.generated_positive and not self.accepted
+
+
+AUTH_ERRORS_THRESHOLD = 0.9
+RATE_LIMITED_THRESHOLD = 0.9
+OTHER_CLIENT_ERRORS_THRESHOLD = 0.1
+# Fewer calls than this and the share accepted is noise rather than a rate.
+MIN_CALLS_FOR_VALID_RATE = 10
+
+
+def auth_error_codes(statistic: StatusCodeStatistic, recorder: RecordedScenario) -> tuple[int, ...]:
+    """Auth status codes that dominate the scenario."""
+    cases = list(recorder.cases.values())
+    if len(cases) == 1:
+        meta = cases[0].value.meta
+        # A scenario that only omits `Authorization` is expected to be rejected.
+        if (
+            meta is not None
+            and isinstance(meta.phase.data, CoveragePhaseData)
+            and meta.phase.data.scenario == CoverageScenario.MISSING_PARAMETER
+            and meta.phase.data.parameter == "Authorization"
+            and meta.phase.data.parameter_location == ParameterLocation.HEADER
+        ):
+            return ()
+    return tuple(
+        code
+        for status_class in (StatusClass.UNAUTHENTICATED, StatusClass.FORBIDDEN)
+        if statistic.ratio_for(status_class) >= AUTH_ERRORS_THRESHOLD
+        for code in statistic.codes_of(status_class)
+    )
+
+
+def missing_base_path(operation: APIOperation) -> str | None:
+    """The path the schema declares that the configured base URL leaves out, if any.
+
+    `--url` is the full base URL, nothing is merged from the schema; if every request 404s, this is the likely cause.
+    """
+    schema = operation.schema
+    configured = schema.config.base_url
+    if configured is None:
+        return None
+    declared = schema.declared_base_path().rstrip("/")
+    if not declared:
+        return None
+    return declared if not urlsplit(configured).path.rstrip("/").endswith(declared) else None
+
+
+def takes_input(operation: APIOperation) -> bool:
+    """Whether the operation has anything a run could have got wrong."""
+    return bool(
+        operation.path_parameters or operation.query or operation.headers or operation.cookies or operation.body
+    )
+
+
+def auth_flow_suggestion(schema: BaseSchema) -> str | None:
+    """Config that logs in through the sign-up and login operations the schema declares, if any."""
+    flow = schema.auth_flow()
+    if flow is None or flow.is_supplied():
+        return None
+    snippet = "\n".join(f"    {line}" for line in flow.config_lines())
+    return (
+        f"{flow.spec.register_operation} and {flow.spec.login_operation} look like a sign-up and login flow. "
+        f"Register an account, then add to schemathesis.toml:\n\n{snippet}"
+    )
+
+
+def _schema_warning_recorder(data: WarningData, warning: SchemaWarning) -> Callable[[], None]:
+    """How to record a schema-level warning in `data`."""
+    label = warning.operation_label
+    message = warning.message
+    kind = warning.kind
+    if kind is SchemathesisWarning.MISSING_DESERIALIZER:
+        return partial(_add_by_group, data.missing_deserializer, warning.group, label, message)
+    if kind is SchemathesisWarning.UNUSED_OPENAPI_AUTH:
+        # Schema-level warning without an operation label
+        return partial(data.unused_openapi_auth.add, message)
+    if kind is SchemathesisWarning.UNSUPPORTED_REGEX:
+        return partial(_add_by_label, data.unsupported_regex, label, message)
+    if kind is SchemathesisWarning.UNRESOLVABLE_REFERENCE:
+        return partial(_add_by_label, data.unresolvable_reference, label, message)
+    if kind is SchemathesisWarning.UNSUPPORTED_FIELD:
+        return partial(_add_by_label, data.unsupported_field, label, message)
+    if kind is SchemathesisWarning.DICTIONARY_MISMATCH:
+        return partial(data.dictionary_mismatch.add, message)
+    if kind is SchemathesisWarning.CONSTANTS_EXTRACTION:
+        return partial(data.constants_extraction.add, message)
+    raise NotImplementedError
+
+
+def _add_by_label(messages: dict[str, set[str]], label: str | None, message: str) -> None:
+    assert label is not None
+    messages.setdefault(label, set()).add(message)
+
+
+def _add_by_group(messages: dict[str, dict[str, set[str]]], group: str | None, label: str | None, message: str) -> None:
+    # Missing deserializer warnings always carry an operation label and a media type group.
+    assert group is not None
+    _add_by_label(messages.setdefault(group, {}), label, message)
+
+
+def any_positive_is_accepted(recorder: RecordedScenario) -> bool:
+    """Whether the API served any positive test case; an undocumented method may be served when the operation is not."""
+    for case in recorder.cases.values():
+        if not is_positive(case):
+            continue
+        interaction = recorder.interactions.get(case.value.id)
+        if interaction is not None and interaction.call_outcome is CallOutcome.ACCEPTED:
+            return True
+    return any(
+        cached.is_positive and cached.call_outcome is CallOutcome.ACCEPTED for cached in recorder.cached_outcomes
+    )
+
+
+def none_served(recorder: RecordedScenario) -> bool:
+    """Whether the server answered every request saying it does not serve the operation."""
+    for interaction in recorder.interactions.values():
+        if interaction.call_outcome is not CallOutcome.NOT_SERVED:
+            return False
+    return all(cached.call_outcome is CallOutcome.NOT_SERVED for cached in recorder.cached_outcomes)
+
+
+def all_positive_are_rejected(recorder: RecordedScenario) -> bool:
+    """Whether the scenario generated positive test cases and the API served none of them."""
+    has_positive = any(is_positive(case) for case in recorder.cases.values()) or any(
+        cached.is_positive for cached in recorder.cached_outcomes
+    )
+    return has_positive and not any_positive_is_accepted(recorder)
+
+
+class WarningCollector:
+    config: ProjectConfig
+    data: WarningData
+    # Operations that got past authentication at some point in the run.
+    authenticated: set[str]
+    # Operations that served positive data at some point in the run.
+    served: set[str]
+    # Whether a warning configured with `fail-on` was recorded that nothing withdraws later.
+    fails: bool
+    # Operations whose missing-auth warning is configured with `fail-on`; a later success withdraws them.
+    fails_on_auth: set[str]
+    # Operations whose missing-test-data warning is configured with `fail-on`; a later success withdraws them.
+    fails_on_missing_test_data: set[str]
+    # Warnings config of each operation with a valid-input rate, to judge the rate once the run is over.
+    valid_rate_warnings: dict[str, WarningsConfig]
+    # Positive responses per operation and phase, to judge rejections once the run is over.
+    phase_responses: dict[tuple[str, PhaseName], PhaseResponses]
+
+    def __init__(self, config: ProjectConfig) -> None:
+        self.config = config
+        self.data = WarningData()
+        self.authenticated = set()
+        self.served = set()
+        self.fails = False
+        self.fails_on_auth = set()
+        self.fails_on_missing_test_data = set()
+        self.valid_rate_warnings = {}
+        self.phase_responses = {}
+
+    def fails_the_run(self) -> bool:
+        """Whether a warning configured with `fail-on` still stands."""
+        return self.fails or bool(self.fails_on_auth) or bool(self.fails_on_missing_test_data)
+
+    def on_engine_finished(self) -> None:
+        # One scenario that served positive data clears the rejections of the phase's other scenarios.
+        for (label, _), responses in self.phase_responses.items():
+            if responses.all_positive_are_rejected:
+                self._check_rejections(label, responses)
+        # A phase can test an operation in several scenarios, so its rate is known only once the run is over.
+        for label, phases in self.data.valid_rates.items():
+            warnings = self.valid_rate_warnings[label]
+            if any(
+                rate.accepted
+                and rate.total >= MIN_CALLS_FOR_VALID_RATE
+                and rate.rate < warnings.low_valid_rate.threshold
+                for rate in phases.values()
+            ):
+                self._handle_warning(
+                    SchemathesisWarning.LOW_VALID_RATE, partial(self.data.low_valid_rate.add, label), warnings
+                )
+
+    def on_startup_warning(self, kind: SchemathesisWarning) -> None:
+        if self.config.warnings.should_fail(kind):
+            self.fails = True
+
+    def on_scenario_finished(self, ctx: BaseExecutionContext, event: events.ScenarioFinished) -> None:
+        if event.phase in UNIT_PHASES:
+            self._check_warnings(ctx, event)
+        elif (
+            event.phase == PhaseName.STATEFUL_TESTING
+            and not event.is_final
+            and event.status not in (Status.INTERRUPTED, Status.SKIP, None)
+        ):
+            self._check_stateful_warnings(ctx, event)
+
+    def on_setup_warnings(self, event: events.SetupWarnings) -> None:
+        """Process schema-level warnings emitted outside of scenarios."""
+        for warning in event.warnings:
+            self._handle_warning(warning.kind, _schema_warning_recorder(self.data, warning))
+
+    def _check_warnings(self, ctx: BaseExecutionContext, event: events.ScenarioFinished) -> None:
+        if event.skip_warning is not None and event.label is not None:
+            self._record_skip_warning(ctx, event)
+            # Synthetic skip scenarios carry no interactions to inspect.
+            return
+
+        statistic = StatusCodeStatistic.from_recorder(event.recorder, ctx.classify_status)
+
+        if statistic.total == 0:
+            return
+
+        # Warnings that explain why valid input was rejected look only at valid input.
+        positive = StatusCodeStatistic.from_recorder(event.recorder, ctx.classify_status, positive_only=True)
+
+        assert event.label is not None
+        try:
+            operation = ctx.find_operation(event.label)
+        except RefResolutionError:
+            # Reported elsewhere
+            return None
+
+        warnings = self.config.warnings_for(operation=operation)
+
+        accepted = any_positive_is_accepted(event.recorder)
+        if accepted:
+            self._mark_authenticated(event.recorder.label)
+            self._mark_served(event.recorder.label)
+
+        if warnings.should_display(SchemathesisWarning.MISSING_AUTH) and event.recorder.label not in self.authenticated:
+            for status_code in auth_error_codes(statistic, event.recorder):
+                self.data.missing_auth.setdefault(status_code, set()).add(event.recorder.label)
+                if self.data.auth_flow_suggestion is None and operation is not None:
+                    self.data.auth_flow_suggestion = auth_flow_suggestion(operation.schema)
+                if warnings.should_fail(SchemathesisWarning.MISSING_AUTH):
+                    self.fails_on_auth.add(event.recorder.label)
+
+        if statistic.ratio_for(StatusClass.RATE_LIMITED) >= RATE_LIMITED_THRESHOLD and warnings.should_display(
+            SchemathesisWarning.RATE_LIMITED
+        ):
+            self._handle_warning(
+                SchemathesisWarning.RATE_LIMITED,
+                lambda: self.data.rate_limited.add(event.recorder.label),
+                warnings,
+            )
+
+        if warnings.should_display(SchemathesisWarning.NOT_SERVED) and none_served(event.recorder):
+            self._handle_warning(
+                SchemathesisWarning.NOT_SERVED, lambda: self.data.not_served.add(event.recorder.label), warnings
+            )
+
+        generates_positive = (
+            GenerationMode.POSITIVE in self.config.generation_for(operation=operation, phase=event.phase.value).modes
+        )
+        if generates_positive:
+            key = (event.recorder.label, event.phase)
+            responses = self.phase_responses.get(key)
+            if responses is None:
+                empty = StatusCodeStatistic(counts={}, total=0, classify_status=ctx.classify_status)
+                responses = self.phase_responses[key] = PhaseResponses(
+                    operation=operation, warnings=warnings, positive=empty
+                )
+            responses.positive.add(positive)
+            responses.generated_positive |= any(is_positive(case) for case in event.recorder.cases.values())
+            responses.accepted |= accepted
+            responses.failed |= event.status != Status.SUCCESS
+
+        # All positive test cases got 4xx and no failure was found
+        if (
+            event.status == Status.SUCCESS
+            and warnings.should_display(SchemathesisWarning.MISSING_TEST_DATA)
+            and generates_positive
+            and all_positive_are_rejected(event.recorder)
+        ):
+            if positive.should_warn_about_missing_test_data():
+                self._handle_warning(
+                    SchemathesisWarning.MISSING_TEST_DATA,
+                    lambda: self._record_missing_test_data(event.recorder.label, operation),
+                    warnings,
+                )
+            # When served and refused requests share a status, only the response bodies tell them apart.
+            if operation is not None and not operation.schema.specification.supports_feature(
+                SpecificationFeature.STATUS_CODE_ANALYSIS
+            ):
+                self._handle_warning(
+                    SchemathesisWarning.MISSING_TEST_DATA,
+                    lambda: self._record_missing_test_data(event.recorder.label, operation),
+                    warnings,
+                )
+
+        # Without positive generation, the few positive cases other phases add give no valid-input rate worth reporting.
+        if not generates_positive:
+            return
+
+        outcomes = positive_call_outcomes(event.recorder)
+        if outcomes.total:
+            phases = self.data.valid_rates.setdefault(event.recorder.label, {})
+            phases.setdefault(event.phase.value, ValidRate()).add(outcomes)
+            self.valid_rate_warnings[event.recorder.label] = warnings
+
+    def _check_rejections(self, label: str, responses: PhaseResponses) -> None:
+        operation = responses.operation
+        warnings = responses.warnings
+        positive = responses.positive
+        # Not gated on success, unlike the mismatch below: a wrong base URL 404s everything and fails other checks.
+        if (
+            warnings.should_display(SchemathesisWarning.BASE_URL_MISMATCH)
+            and positive.should_warn_about_missing_test_data()
+        ):
+            missing = missing_base_path(operation) if operation is not None else None
+            if missing is not None:
+                assert operation is not None
+                self.data.base_url_suggestion = f"{(operation.schema.config.base_url or '').rstrip('/')}{missing}"
+                self._handle_warning(
+                    SchemathesisWarning.BASE_URL_MISMATCH, partial(self.data.base_url_mismatch.add, label), warnings
+                )
+        if not responses.failed and positive.should_warn_about_validation_mismatch():
+            self._handle_warning(
+                SchemathesisWarning.VALIDATION_MISMATCH, partial(self.data.validation_mismatch.add, label), warnings
+            )
+
+    def _record_missing_test_data(self, label: str, operation: APIOperation | None) -> None:
+        """Record the operation, capturing the link graph the first time one warns."""
+        if label in self.served:
+            return
+        if operation is not None:
+            if self.data.linked_operations is None:
+                self.data.linked_operations = operation.schema.operations_with_incoming_links()
+            if self.data.resource_producers is None:
+                self.data.resource_producers = operation.schema.resource_producers()
+            if not takes_input(operation):
+                self.data.parameterless.add(label)
+        self.data.missing_test_data.add(label)
+
+    def _mark_authenticated(self, label: str) -> None:
+        """Take an operation out of the auth warning, and keep it out for the rest of the run."""
+        self.authenticated.add(label)
+        self.fails_on_auth.discard(label)
+        for status_code, labels in list(self.data.missing_auth.items()):
+            labels.discard(label)
+            if not labels:
+                del self.data.missing_auth[status_code]
+
+    def _mark_served(self, label: str) -> None:
+        """Take an operation out of the missing-test-data warning, and keep it out for the rest of the run."""
+        self.served.add(label)
+        self.data.missing_test_data.discard(label)
+        self.fails_on_missing_test_data.discard(label)
+
+    def _handle_warning(
+        self, kind: SchemathesisWarning, record_callback: Callable[[], None], warnings: WarningsConfig | None = None
+    ) -> None:
+        """Handle a warning by checking display/fail config and recording it."""
+        if warnings is None:
+            warnings = self.config.warnings
+        if not warnings.should_display(kind):
+            return
+        already_missing = set(self.data.missing_test_data)
+        record_callback()
+        if warnings.should_fail(kind):
+            if kind is SchemathesisWarning.MISSING_TEST_DATA:
+                # Only operations recorded under this config fail the run; others may not set `fail-on`.
+                self.fails_on_missing_test_data.update(self.data.missing_test_data - already_missing)
+            else:
+                self.fails = True
+
+    def _record_skip_warning(self, ctx: BaseExecutionContext, event: events.ScenarioFinished) -> None:
+        """Record a warning surfaced via a supervisor-driven scenario skip."""
+        assert event.skip_warning is not None
+        assert event.label is not None
+        operation = ctx.find_operation(event.label)
+        warnings = self.config.warnings_for(operation=operation)
+        if event.skip_warning is SchemathesisWarning.METHOD_NOT_ALLOWED and warnings.should_display(
+            SchemathesisWarning.METHOD_NOT_ALLOWED
+        ):
+            self.data.method_not_allowed.add(event.label)
+            if warnings.should_fail(SchemathesisWarning.METHOD_NOT_ALLOWED):
+                self.fails = True
+        elif event.skip_warning is SchemathesisWarning.NOT_SERVED:
+            self._handle_warning(
+                SchemathesisWarning.NOT_SERVED, partial(self.data.not_served.add, event.label), warnings
+            )
+
+    def on_unmatched_filters(self, statistic: ApiStatistic) -> None:
+        """Record filter expressions that no operation matched."""
+        for entry in statistic.unmatched_filters:
+            message = describe_filter(entry)
+            if entry.suggestion is not None:
+                message += f" (did you mean {entry.suggestion!r}?)"
+            self._handle_warning(SchemathesisWarning.UNMATCHED_FILTER, partial(self.data.unmatched_filter.add, message))
+
+    def _check_stateful_warnings(self, ctx: BaseExecutionContext, event: events.ScenarioFinished) -> None:
+        # Stateful responses that served an operation withdraw its missing-test-data warning
+        for key, node in event.recorder.cases.items():
+            label = node.value.operation.label
+            self.data.stateful_exercised.add(label)
+            interaction = event.recorder.interactions.get(key)
+            if (
+                label in self.data.missing_test_data
+                and interaction is not None
+                and interaction.call_outcome is CallOutcome.ACCEPTED
+            ):
+                self._mark_served(label)

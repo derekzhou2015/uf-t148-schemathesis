@@ -1,0 +1,85 @@
+Exit code: 1
+---
+Stdout:
+Schemathesis dev
+━━━━━━━━━━━━━━━━
+
+ ✅  Loaded specification from /tmp/schema.json (in 0.00s)
+
+     Base URL:         http://127.0.0.1
+     Specification:    Open API 3.0.2
+     Operations:       1 selected / 1 total
+
+ ✅  API capabilities:
+
+     Supports NULL byte in headers:                            ✓
+     Accepts backslash and control characters in URL paths:    ✓
+
+ ⏭   Examples (in 0.00s)
+
+     ⏭  1 skipped
+
+ ❌  Coverage (in 0.00s)
+
+     ❌ 1 failed
+
+ 🚫  Fuzzing (in 0.00s)
+
+     🚫 1 error
+
+==================================== ERRORS ====================================
+________________________________ POST /api/csv _________________________________
+Serialization not possible
+
+No supported serializers for media types: application/x-tsv
+Check your schema or add custom serializers: https://schemathesis.readthedocs.io/en/stable/guides/custom-serializers/
+
+Need more help?
+    Join our Discord server: https://discord.gg/R9ASRAmHnA
+
+=================================== FAILURES ===================================
+________________________________ POST /api/csv _________________________________
+1. Test Case ID: <PLACEHOLDER>
+
+- ST201 Schema-violating request accepted
+
+    Invalid data should have been rejected
+    Expected: 400, 401, 403, 404, 405, 406, 409, 415, 422, 428, 429, 5xx
+    Invalid component: Missing request body
+
+[200] OK:
+
+    `[]`
+
+Reproduce with:
+
+    curl -X POST http://127.0.0.1/api/csv
+
+    st replay <PLACEHOLDER>
+
+=================================== SUMMARY ====================================
+
+API Operations:
+  Selected: 1/1
+  Tested: 1
+
+Test Phases:
+  ⏭  Examples
+  ❌ Coverage
+  🚫 Fuzzing
+  ⏭  Stateful (not applicable)
+
+Failures:
+  ❌ ST201 Schema-violating request accepted: 1
+
+For more information, run `st explain ST201`.
+
+Errors:
+  🚫 Serialization not possible: 1
+
+Test cases:
+  N generated, N found N unique failures
+
+Seed: 42
+
+========================= 1 failure, 1 error in 1.00s ==========================

@@ -1,0 +1,152 @@
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
+from urllib.parse import quote
+
+T = TypeVar("T")
+
+# Attribute name on `Case` / `APIOperation` holding generated values for a parameter location.
+ContainerName: TypeAlias = Literal["path_parameters", "query", "headers", "cookies", "body"]
+
+LOCATION_TO_CONTAINER: dict[str, ContainerName] = {
+    "path": "path_parameters",
+    "query": "query",
+    "header": "headers",
+    "cookie": "cookies",
+    "body": "body",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SkippedParameter:
+    """A parameter left out of an operation because its schema could not be parsed."""
+
+    location: str
+    # `None` for an OpenAPI 3 request body, which is unnamed.
+    name: str | None
+    reference: str
+    # Only a required request body can be skipped; every other required parameter is a schema error.
+    required: bool = False
+
+    @property
+    def label(self) -> str:
+        if self.name is None:
+            return f"`{self.location}`"
+        return f"`{self.location}` parameter `{self.name}`"
+
+
+class RawQueryString(str):
+    """Pre-serialized raw query string chunk."""
+
+    __slots__ = ()
+
+
+# Carries raw query string payloads for OpenAPI 3.2 `in: querystring`.
+RAW_QUERY_STRING_KEY = "x-schemathesis-raw-query-string"
+
+
+# jsonschema_rs rejects `str` subclasses like these; pass containers through `plain_str_values` first.
+class DelimitedValue(str):
+    """A delimiter-joined array/object parameter in logical form.
+
+    `encoded` is the wire form: elements percent-encoded, delimiters literal, so a server can split it.
+    """
+
+    encoded: str
+    __slots__ = ("encoded",)
+
+    def __new__(cls, logical: str, encoded: str) -> "DelimitedValue":
+        instance = super().__new__(cls, logical)
+        instance.encoded = encoded
+        return instance
+
+
+class EncodedPath(str):
+    """A fully percent-encoded path parameter value. Re-quoting it is a no-op."""
+
+    __slots__ = ()
+
+
+def plain_str_values(container: dict[str, Any]) -> dict[str, Any]:
+    """Downcast `str` subclasses to plain `str`; jsonschema_rs rejects subclasses."""
+    converted = None
+    for key, value in container.items():
+        if type(value) is not str and isinstance(value, str):
+            if converted is None:
+                converted = dict(container)
+            converted[key] = str(value)
+    return converted if converted is not None else container
+
+
+def split_delimited_query(params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Split off pre-encoded delimited values, returning their `key=value` chunk and the rest."""
+    raw_parts = [
+        f"{quote(str(key), safe='')}={value.encoded}"
+        for key, value in params.items()
+        if isinstance(value, DelimitedValue)
+    ]
+    if not raw_parts:
+        return "", params
+    rest = {key: value for key, value in params.items() if not isinstance(value, DelimitedValue)}
+    return "&".join(raw_parts), rest
+
+
+# `StrEnum` rejects the `None` value of `UNKNOWN`.
+class ParameterLocation(str, Enum):  # noqa: UP042
+    QUERY = "query"
+    HEADER = "header"
+    PATH = "path"
+    COOKIE = "cookie"
+    BODY = "body"
+    UNKNOWN = None
+
+    if TYPE_CHECKING:
+        container_name: ContainerName
+        is_in_header: bool
+
+
+# Plain instance attributes: hot paths read them faster than through a property.
+ParameterLocation.QUERY.container_name = "query"
+ParameterLocation.HEADER.container_name = "headers"
+ParameterLocation.PATH.container_name = "path_parameters"
+ParameterLocation.COOKIE.container_name = "cookies"
+ParameterLocation.BODY.container_name = "body"
+
+ParameterLocation.QUERY.is_in_header = False
+ParameterLocation.HEADER.is_in_header = True
+ParameterLocation.PATH.is_in_header = False
+ParameterLocation.COOKIE.is_in_header = True
+ParameterLocation.BODY.is_in_header = False
+ParameterLocation.UNKNOWN.is_in_header = False
+
+HEADER_LOCATIONS = frozenset([ParameterLocation.HEADER, ParameterLocation.COOKIE])
+# Locations of named parameters, without the body.
+CONCRETE_LOCATIONS = (
+    ParameterLocation.PATH,
+    ParameterLocation.QUERY,
+    ParameterLocation.HEADER,
+    ParameterLocation.COOKIE,
+)
+# Every location a case carries values in.
+PARAMETER_LOCATIONS = (*CONCRETE_LOCATIONS, ParameterLocation.BODY)
+# Locations where an undeclared property reaches the server as extra data.
+EXTRA_PROPERTY_LOCATIONS = frozenset(
+    [ParameterLocation.QUERY, ParameterLocation.HEADER, ParameterLocation.COOKIE, ParameterLocation.BODY]
+)
+
+CONTAINER_TO_LOCATION: dict[ContainerName, ParameterLocation] = {
+    "path_parameters": ParameterLocation.PATH,
+    "query": ParameterLocation.QUERY,
+    "headers": ParameterLocation.HEADER,
+    "cookies": ParameterLocation.COOKIE,
+    "body": ParameterLocation.BODY,
+}
+
+
+def iter_path_parameters(parameters: Mapping[str, T]) -> Iterator[tuple[str, T]]:
+    """Yield `(name, value)` for entries keyed `path.<name>` (the OpenAPI link parameter convention)."""
+    prefix = f"{ParameterLocation.PATH.value}."
+    for key, value in parameters.items():
+        if key.startswith(prefix):
+            yield key[len(prefix) :], value

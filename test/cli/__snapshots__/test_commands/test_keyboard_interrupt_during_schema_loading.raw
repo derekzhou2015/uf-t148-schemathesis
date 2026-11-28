@@ -1,0 +1,7 @@
+Exit code: 130
+---
+Stdout:
+Schemathesis dev
+━━━━━━━━━━━━━━━━
+
+ ⚡  Loading interrupted after 0.00s while loading from http://127.0.0.1/openapi.json

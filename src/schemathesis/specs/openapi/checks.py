@@ -1,0 +1,1818 @@
+from __future__ import annotations
+
+import enum
+import http.client
+import json
+import re
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from email.parser import BytesParser
+from email.policy import HTTP
+from functools import wraps
+from http.cookies import CookieError, SimpleCookie
+from typing import TYPE_CHECKING, Any, NoReturn, cast
+from urllib.parse import ParseResult, parse_qs, unquote, urlparse
+
+import schemathesis
+from schemathesis.checks import CheckContext, CheckFunction
+from schemathesis.core import NOT_SET, media_types, string_to_boolean
+from schemathesis.core.errors import InvalidSchema
+from schemathesis.core.failures import AcceptedNegativeData, AuthScenario, Failure, IgnoredAuth
+from schemathesis.core.jsonschema import (
+    BUNDLE_STORAGE_KEY,
+    get_type,
+    make_validator,
+    maybe_resolve_bundled,
+    property_schemas,
+    resolve_bundled_ref,
+    schema_with_bundle,
+    try_make_validator,
+)
+from schemathesis.core.jsonschema.types import JsonSchema, as_object_schema
+from schemathesis.core.mutations import Mutation, OperatorKind, render_mutations
+from schemathesis.core.parameters import (
+    CONCRETE_LOCATIONS,
+    PARAMETER_LOCATIONS,
+    ParameterLocation,
+    plain_str_values,
+)
+from schemathesis.core.transport import (
+    AUTH_REJECTION_STATUSES,
+    SAFE_METHODS,
+    CallOutcome,
+    Response,
+    expand_status_code,
+    expand_status_codes,
+    response_content_type,
+)
+from schemathesis.generation.case import Case
+from schemathesis.generation.meta import (
+    REQUEST_SHAPE_PROBES,
+    CoveragePhaseData,
+    CoverageScenario,
+    FuzzingPhaseData,
+    StatefulPhaseData,
+    coverage_scenario,
+)
+from schemathesis.hooks import dispatch_classify_call_outcome
+from schemathesis.openapi.checks import (
+    AllowHeaderMismatch,
+    EnsureResourceAvailability,
+    JsonSchemaError,
+    MalformedMediaType,
+    MissingContentType,
+    MissingHeaderNotRejected,
+    MissingHeaders,
+    RejectedPositiveData,
+    UndefinedContentType,
+    UndefinedStatusCode,
+    UnsupportedMethodResponse,
+    UseAfterFree,
+)
+from schemathesis.specs.openapi._auth_retry import (
+    get_security_parameters,
+    remove_auth,
+    send_probe,
+    set_auth_for_case,
+)
+from schemathesis.specs.openapi.serialization import COLLECTION_FORMAT_DELIMITERS
+from schemathesis.specs.openapi.utils import (
+    coerce_wire_string,
+    declared_methods,
+    numeric_wire_value_is_valid,
+    parameter_types,
+    reads_as_null,
+    sent_text_is_valid,
+)
+from schemathesis.transport.prepare import prepare_path, replaces_body
+from schemathesis.transport.serialization import contains_binary
+
+if TYPE_CHECKING:
+    import jsonschema_rs
+
+    from schemathesis.engine.recorder import RecordedScenario
+    from schemathesis.schemas import APIOperation
+    from schemathesis.specs.openapi.adapter.parameters import OpenApiParameter, OpenApiParameterSet
+    from schemathesis.specs.openapi.adapter.security import SecurityParameter
+    from schemathesis.specs.openapi.schemas import OpenApiSchema
+
+
+def is_unexpected_http_status_case(case: Case) -> bool:
+    # Skip checks for request-shape probes whose response conformance is irrelevant.
+    return coverage_scenario(case) in REQUEST_SHAPE_PROBES
+
+
+def _is_openapi(case: Case) -> bool:
+    from schemathesis.specs.openapi.schemas import OpenApiSchema
+
+    return isinstance(case.operation.schema, OpenApiSchema)
+
+
+def requires_openapi_schema(func: CheckFunction) -> CheckFunction:
+    """Skip the check if the operation does not belong to an OpenAPI schema."""
+
+    @wraps(func)
+    def wrapper(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+        if not _is_openapi(case):
+            return True
+        return func(ctx, response, case)
+
+    return wrapper
+
+
+def skips_on_unexpected_http_status(func: CheckFunction) -> CheckFunction:
+    """Skip the check when a coverage request-shape probe targets the server."""
+
+    @wraps(func)
+    def wrapper(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+        if is_unexpected_http_status_case(case):
+            return True
+        return func(ctx, response, case)
+
+    return wrapper
+
+
+def requires_case_meta(func: CheckFunction) -> CheckFunction:
+    """Skip the check when `case.meta` is not available."""
+
+    @wraps(func)
+    def wrapper(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+        if case.meta is None:
+            return True
+        return func(ctx, response, case)
+
+    return wrapper
+
+
+def _get_openapi_schema(case: Case) -> OpenApiSchema:
+    return cast("OpenApiSchema", case.operation.schema)
+
+
+@schemathesis.check
+@requires_openapi_schema
+@skips_on_unexpected_http_status
+def status_code_conformance(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    status_codes = case.operation.responses.status_codes
+    # "default" can be used as the default response object for all HTTP codes that are not covered individually
+    if "default" in status_codes:
+        return None
+    allowed_status_codes = list(_expand_status_codes(status_codes))
+    if response.status_code not in allowed_status_codes:
+        defined_status_codes = list(map(str, status_codes))
+        responses_list = ", ".join(defined_status_codes)
+        raise UndefinedStatusCode(
+            operation=case.operation.label,
+            status_code=response.status_code,
+            defined_status_codes=defined_status_codes,
+            allowed_status_codes=allowed_status_codes,
+            message=f"Received: {response.status_code}\nDocumented: {responses_list}",
+        )
+    return None  # explicitly return None for mypy
+
+
+def _expand_status_codes(responses: tuple[str, ...]) -> Iterator[int]:
+    for code in responses:
+        yield from expand_status_code(code)
+
+
+@schemathesis.check
+@requires_openapi_schema
+@skips_on_unexpected_http_status
+def content_type_conformance(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    schema = _get_openapi_schema(case)
+    documented_content_types = schema.get_content_types(case.operation, response)
+    if not documented_content_types:
+        return None
+    content_type = response_content_type(response)
+    if content_type is None:
+        all_media_types = [f"\n- `{content_type}`" for content_type in documented_content_types]
+        raise MissingContentType(
+            operation=case.operation.label,
+            message=f"The following media types are documented in the schema:{''.join(all_media_types)}",
+            media_types=documented_content_types,
+        )
+    for option in documented_content_types:
+        try:
+            expected_main, expected_sub = media_types.parse(option)
+        except ValueError:
+            _reraise_malformed_media_type(case, "Schema", option, option)
+        try:
+            received_main, received_sub = media_types.parse(content_type)
+        except ValueError:
+            _reraise_malformed_media_type(case, "Response", content_type, option)
+        if media_types.matches_parts((expected_main, expected_sub), (received_main, received_sub)):
+            return None
+    raise UndefinedContentType(
+        operation=case.operation.label,
+        message=f"Received: {content_type}\nDocumented: {', '.join(documented_content_types)}",
+        content_type=content_type,
+        defined_content_types=documented_content_types,
+    )
+
+
+def _reraise_malformed_media_type(case: Case, location: str, actual: str, defined: str) -> NoReturn:
+    raise MalformedMediaType(
+        operation=case.operation.label,
+        message=f"Media type for {location} is incorrect\n\nReceived: {actual}\nDocumented: {defined}",
+        actual=actual,
+        defined=defined,
+    )
+
+
+@schemathesis.check
+@requires_openapi_schema
+@skips_on_unexpected_http_status
+def response_headers_conformance(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    from schemathesis.specs.openapi.validation import maybe_raise_one_or_more
+
+    response_definition = case.operation.responses.find_by_status_code(response.status_code)
+    if response_definition is None:
+        return None
+    headers = response_definition.headers
+    if not headers:
+        return None
+
+    errors: list[Failure] = []
+
+    missing_headers = []
+
+    for name, header in headers.items():
+        values = response.headers.get(name.lower())
+        if values is None:
+            if header.is_required:
+                missing_headers.append(name)
+            continue
+        # A header whose schema names a missing component has nothing to validate against.
+        if header.unresolvable_reference is not None:
+            continue
+        if header.is_json:
+            coerced = _parse_json_header_value(values[0])
+        else:
+            coerced = _coerce_header_value(values[0], header.schema, explode=header.definition.get("explode", False))
+        for exc in header.validator.iter_errors(coerced):
+            errors.append(
+                JsonSchemaError.from_exception(
+                    title="Response header does not conform to the schema",
+                    operation=case.operation.label,
+                    exc=exc,
+                    root_schema=header.schema,
+                    config=case.operation.schema.config.output,
+                    name_to_uri=header.name_to_uri,
+                    location=("headers", name),
+                )
+            )
+
+    if missing_headers:
+        formatted_headers = [f"\n- `{header}`" for header in missing_headers]
+        message = f"The following required headers are missing from the response:{''.join(formatted_headers)}"
+        errors.append(MissingHeaders(operation=case.operation.label, message=message, missing_headers=missing_headers))
+
+    return maybe_raise_one_or_more(errors)  # type: ignore[func-returns-value]
+
+
+def _parse_json_header_value(value: str) -> object:
+    # A value that is not JSON is validated as text, so the schema reports the mismatch
+    try:
+        return json.loads(value)
+    except ValueError:
+        return value
+
+
+def _coerce_header_value(value: str, schema: dict[str, Any], *, explode: bool = False) -> Any:
+    types = get_type(schema)
+
+    # OpenAPI 3 headers use `simple` style: `k=v,k=v` when exploded, `k,v,k,v` otherwise.
+    if "object" in types and "type" in schema:
+        if explode:
+            pairs = [item.split("=", 1) for item in value.split(",")]
+        else:
+            items = value.split(",")
+            pairs = [items[i : i + 2] for i in range(0, len(items), 2)]
+        if any(len(pair) != 2 for pair in pairs):
+            return value
+        properties = schema.get("properties") or {}
+        additional = schema.get("additionalProperties")
+        fallback = additional if isinstance(additional, dict) else {}
+        return {key: _coerce_header_value(item, properties.get(key, fallback)) for key, item in pairs}
+
+    # An untyped schema also admits arrays, but its header value is not a delimited list.
+    if "array" in types and "type" in schema:
+        # Swagger 2.0 joins items with `collectionFormat` (default `csv`); each split item is coerced against `items`.
+        collection_format = schema.get("collectionFormat", "csv")
+        delimiter = COLLECTION_FORMAT_DELIMITERS.get(collection_format)
+        if delimiter is None:
+            return value
+        items_schema = schema.get("items") or {}
+        return [_coerce_header_value(item, items_schema) for item in value.split(delimiter)]
+    # Header text is already a valid string, so only non-string types need parsing.
+    if "string" in types:
+        return value
+    if "null" in types and value.lower() == "null":
+        return None
+    coerced = coerce_wire_string(value, types)
+    return value if coerced is None else coerced
+
+
+@schemathesis.check
+@skips_on_unexpected_http_status
+def response_schema_conformance(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    return case.operation.validate_response(response, case=case)
+
+
+def _is_stringifying_media_type(media_type: str) -> bool:
+    """Whether the media type sends every value as a string, as text types and `application/octet-stream` do."""
+    return media_types.is_sent_as_text_parts(media_types.parse(media_type)) or media_type == "application/octet-stream"
+
+
+def _declared_parameters_are_valid(case: Case, location: ParameterLocation) -> bool:
+    """Whether the only difference from a valid request at `location` is undeclared extras, which servers ignore."""
+    # Every non-body container defaults to an empty mapping, and the caller never passes `BODY`.
+    value = case.get_container(location)
+    assert isinstance(value, Mapping)
+    container = case.operation.get_parameter_set(location)
+    schema = container.schema
+    properties = property_schemas(schema)
+    if _has_serialization_sensitive_types(properties, container):
+        # Arrays and objects are rewritten on the wire, so post-serialization validity is unknowable.
+        return False
+    validator_cls = case.operation.schema.adapter.jsonschema_validator_cls
+    try:
+        declared = {
+            name: _boolean_from_wire_spelling(item, properties.get(name, {}), validator_cls)
+            for name, item in value.items()
+            if name in container
+        }
+        return make_validator(schema, validator_cls).is_valid(declared)
+    except Exception:
+        # Schema the validator cannot read (e.g. a pattern valid in Python but not ECMA 262).
+        return False
+
+
+def _has_other_negated_location(case: Case, *locations: ParameterLocation) -> bool:
+    """Whether a location outside `locations` carries a negation the server could act on."""
+    meta = case.meta
+    assert meta is not None
+    for other in PARAMETER_LOCATIONS:
+        if other in locations:
+            continue
+        if not meta.is_negative_at(other):
+            continue
+        if other != ParameterLocation.BODY and _declared_parameters_are_valid(case, other):
+            continue
+        return True
+    return False
+
+
+def _body_negation_becomes_valid_after_serialization(response: Response, case: Case) -> bool:
+    """Whether the body is the only negative part and turns valid once serialized, e.g. stringified as `text/plain`."""
+    meta = case.meta
+    assert meta is not None
+
+    if not meta.is_negative_at(ParameterLocation.BODY):
+        return False
+
+    media_type = case.media_type
+    if media_type is None:
+        return False
+
+    if (
+        not _is_stringifying_media_type(media_type)
+        and not _form_body_is_valid_as_sent(response, case, media_type)
+        and not _parts_body_is_valid_as_sent(response, case, media_type)
+    ):
+        return False
+
+    return not _has_other_negated_location(case, ParameterLocation.BODY)
+
+
+def _parts_body_is_valid_as_sent(response: Response, case: Case, media_type: str) -> bool:
+    """Whether a body sent as unnamed parts, e.g. `multipart/mixed`, carried no parts while the schema admits none."""
+    if not media_types.is_positional_multipart(media_type):
+        return False
+    request = response.request
+    headers = f"Content-Type: {request.headers.get('Content-Type', '')}\r\n\r\n".encode()
+    boundary = BytesParser(policy=HTTP).parsebytes(headers).get_boundary()
+    # A document holding only its closing delimiter has no parts, which a server reads as the empty array.
+    if not isinstance(request.body, bytes) or request.body.strip() != f"--{boundary}--".encode():
+        return False
+    body = case.operation.get_body_for_media_type(media_type)
+    if body is None:
+        return False
+    try:
+        return body.is_valid([])
+    except ValueError:
+        # A schema no validator loads, e.g. one holding YAML `!!binary` values, leaves validity unknown.
+        return False
+
+
+def _form_body_is_valid_as_sent(response: Response, case: Case, media_type: str) -> bool:
+    """Whether a form body satisfies its schema as the server reads the fields sent."""
+    body = case.body
+    if not isinstance(body, dict):
+        return False
+    fields = _sent_form_fields(response, media_type)
+    if fields is None:
+        return False
+    alternative = case.operation.get_body_for_media_type(media_type)
+    if alternative is None:
+        return False
+    # Urlencoded names round-trip exactly, while multipart escapes some characters in part names.
+    is_urlencoded = media_types.is_form_urlencoded(media_type)
+    try:
+        validator_cls = _get_openapi_schema(case).adapter.jsonschema_validator_cls
+        validator = make_validator(alternative.optimized_schema, validator_cls)
+        properties = maybe_resolve_bundled(alternative.optimized_schema).get("properties", {})
+        # A field missing from the wire was never received; empty lists and objects send nothing at all.
+        sent: dict[str, object] = {
+            name: value
+            for name, value in body.items()
+            if name not in fields and not is_urlencoded and value not in ([], {})
+        }
+        for name, texts in fields.items():
+            if None in texts:
+                # Typed parts are not plain text, so they keep the generated value.
+                if name in body:
+                    sent[name] = body[name]
+                continue
+            if _deep_object_member(name, properties) is not None:
+                # Object members are read as in a query: the text sent, or the repeated value that fits the member.
+                sent[name] = texts[0] if len(texts) == 1 else list(texts)
+                continue
+            part_readings = [_form_text_readings(cast(str, text)) for text in texts]
+            readings: list[object] = [reading for part in part_readings for reading in part]
+            if not is_urlencoded:
+                # Multipart sends each array item as its own part; urlencoded styles may join items into one value.
+                readings = [[part[0] for part in part_readings], [part[-1] for part in part_readings], *readings]
+            # Servers read one of the repeated values and may parse it into the declared type.
+            sent[name] = next(
+                (reading for reading in readings if not _has_errors_at(validator, {**sent, name: reading}, name)),
+                readings[0],
+            )
+        return validator.is_valid(_fold_bracketed_names(sent, properties, validator_cls, alternative.optimized_schema))
+    except Exception:
+        # Schemas the validator cannot read - can't tell whether the sent body is valid
+        return False
+
+
+def _form_text_readings(text: str) -> list[object]:
+    """The ways a server may read a form field: as text, or parsed as JSON into a number, boolean, or null."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return [text]
+    return [text, parsed]
+
+
+def _has_errors_at(validator: jsonschema_rs.Validator, instance: dict[str, object], name: str) -> bool:
+    return any(error.instance_path[:1] == [name] for error in validator.iter_errors(instance))
+
+
+def _sent_form_fields(response: Response, media_type: str) -> Mapping[str, Sequence[str | None]] | None:
+    """Field values in the sent form body; `None` marks a typed value, sent neither as plain text nor as a file."""
+    content = response.request.body
+    if isinstance(content, str):
+        content = content.encode()
+    if not isinstance(content, bytes):
+        return None
+    if media_types.is_form_urlencoded(media_type):
+        return parse_qs(content.decode("ascii", errors="replace"), keep_blank_values=True)
+    if media_types.parse(media_type) != ("multipart", "form-data"):
+        return None
+    content_type = response.request.headers.get("Content-Type", "")
+    message = BytesParser(policy=HTTP).parsebytes(f"Content-Type: {content_type}\r\n\r\n".encode() + content)
+    fields: dict[str, list[str | None]] = {}
+    for part in message.iter_parts():
+        # The encoder names every part.
+        name = cast(str, part.get_param("name", header="content-disposition"))
+        text = None
+        payload = part.get_payload(decode=True)
+        # Parts with their own content type are typed values; files, marked by a filename, reach the server as is.
+        if isinstance(payload, bytes) and (part.get_filename() is not None or "content-type" not in part):
+            # Servers decode form text leniently, replacing bytes that are not valid UTF-8.
+            text = payload.decode(errors="replace")
+        fields.setdefault(name, []).append(text)
+    return fields
+
+
+def _body_negation_is_only_forbidden_property(case: Case) -> bool:
+    """Whether the body breaks only properties the request schema forbids, such as read-only ones.
+
+    The spec lets servers ignore such input, so accepting it is no failure.
+    """
+    meta = case.meta
+    assert meta is not None
+
+    if not meta.is_negative_at(ParameterLocation.BODY):
+        return False
+
+    # Another negative component carries its own expectation, so the check still applies.
+    if _has_other_negated_location(case, ParameterLocation.BODY):
+        return False
+
+    if case.body is NOT_SET:
+        return False
+
+    validator_cls = _get_openapi_schema(case).adapter.jsonschema_validator_cls
+    alternative = case.operation.get_body_for_media_type(case.media_type)
+    if alternative is None:
+        return False
+    schema = alternative.optimized_schema
+    permissive = alternative.permissive_schema
+    # No property was forbidden, so validating against the permissive schema would repeat the check below.
+    if permissive is schema:
+        return False
+    try:
+        if make_validator(schema, validator_cls).is_valid(case.body):
+            return False
+        return make_validator(permissive, validator_cls).is_valid(case.body)
+    except Exception:
+        # Schemas or values the validator cannot read: what was negated is unknown
+        return False
+
+
+def _single_element_array_becomes_valid_after_serialization(response: Response, case: Case) -> bool:
+    """Whether array values for scalar query parameters reach the server as valid text.
+
+    `[67]` sends `?page=67` like a scalar, and frameworks may pick any repeated key, so one valid element suffices.
+    """
+    from schemathesis.specs.openapi.adapter.parameters import OpenApiParameter
+
+    meta = case.meta
+    assert meta is not None
+
+    location = ParameterLocation.QUERY
+    if not meta.is_negative_at(location):
+        return False
+    query: object = case.query
+    if not isinstance(query, Mapping):
+        return False
+
+    neutralized: set[tuple[ParameterLocation, str]] = set()
+    sent_query = _sent_query_values(response, case)
+
+    for param_name, param_value in query.items():
+        param = case.operation.query.get(param_name)
+        if param is None:
+            # This is an additional property, not a schema-defined parameter
+            continue
+        assert isinstance(param, OpenApiParameter)
+
+        # An optional parameter that was not sent at all can't make the request invalid.
+        if sent_query is not None and param_name not in sent_query and not param.is_required:
+            neutralized.add((location, param_name))
+            continue
+
+        elements = param_value if isinstance(param_value, list) else []
+        sent_texts = sent_query.get(param_name, []) if sent_query is not None else []
+        if not elements and not sent_texts:
+            continue
+
+        schema = param.validation_schema
+        expected_types = parameter_types(schema)
+
+        if _declares_type(schema, "array"):
+            continue
+
+        try:
+            validator = param.get_validator()
+        except Exception:
+            neutralized.add((location, param_name))
+            continue
+        for element in elements:
+            if validator.is_valid(element):
+                neutralized.add((location, param_name))
+                break
+            # A string like "44" sends like int 44, and frameworks coerce query text to numbers and booleans.
+            if isinstance(element, str):
+                coerced = coerce_wire_string(element, expected_types)
+                if coerced is not None and numeric_wire_value_is_valid(coerced, validator.is_valid):
+                    neutralized.add((location, param_name))
+                    break
+        # Nested lists and objects reach the server as repeated keys or their string representation.
+        if any(sent_text_is_valid(text, validator.is_valid, expected_types) for text in sent_texts):
+            neutralized.add((location, param_name))
+
+    if not neutralized:
+        return False
+    mutations = meta.phase.data.mutations
+    if not mutations:
+        # Without mutation records, any negative component outside the query still makes the request invalid.
+        return all(
+            component_location == location or not component.mode.is_negative
+            for component_location, component in meta.components.items()
+        )
+    # Any other mutated parameter or location still makes the request invalid.
+    return all((mutation.parameter_location, mutation.parameter) in neutralized for mutation in mutations)
+
+
+def _wire_value_matches_parameter(parameter: OpenApiParameter, wire_value: str) -> bool:
+    """Whether the text sent for `parameter` satisfies its original schema."""
+    try:
+        validator = parameter.get_validator()
+    except Exception:
+        # The validator rejects the schema, so validity is unknown and nothing is reported.
+        return True
+    return sent_text_is_valid(wire_value, validator.is_valid, parameter_types(parameter.validation_schema))
+
+
+def _type_mutations_become_valid_after_serialization(case: Case) -> bool:
+    """Whether every type mutation of a numeric path or query parameter still parses as that type once sent as text.
+
+    E.g. a string `"5"`, a query object `{"5": "x"}` sent as `?param=5`, or a path `%2B1` decoded to `+1`.
+    """
+    meta = case.meta
+    assert meta is not None
+
+    phase_data = meta.phase.data
+    if not isinstance(phase_data, (FuzzingPhaseData, StatefulPhaseData)) or not phase_data.mutations:
+        return False
+
+    locations = set()
+    for mutation in phase_data.mutations:
+        location = mutation.parameter_location
+        component = meta.components.get(location) if location is not None else None
+        if (
+            mutation.operator != OperatorKind.CHANGE_TYPE
+            or location not in (ParameterLocation.PATH, ParameterLocation.QUERY)
+            or component is None
+            or not component.mode.is_negative
+            or mutation.parameter is None
+            or not _type_mutation_is_valid_on_wire(case, location, mutation.parameter)
+        ):
+            return False
+        locations.add(location)
+
+    # Other negative locations still need checking
+    return not _has_other_negated_location(case, *locations)
+
+
+def _type_mutation_is_valid_on_wire(case: Case, location: ParameterLocation, name: str) -> bool:
+    from schemathesis.specs.openapi.adapter.parameters import OpenApiParameter
+
+    case_container = case.get_container(location)
+    parameter = case.operation.get_parameter_set(location).get(name)
+    if not isinstance(case_container, Mapping) or name not in case_container:
+        return False
+    if not isinstance(parameter, OpenApiParameter):
+        return False
+
+    value = case_container[name]
+    if isinstance(value, (str, int, float)):
+        # `str` subclasses like already-encoded path values are rejected by the validator.
+        wire_value = str(value)
+        # Path parameters are URL-encoded; decode before parsing.
+        if location == ParameterLocation.PATH:
+            wire_value = unquote(wire_value)
+        return _wire_value_matches_parameter(parameter, wire_value)
+    if location == ParameterLocation.QUERY and isinstance(value, dict):
+        # `urlencode(doseq=True)` sends each dict key as a value: `{"5": "x"}` becomes `?page_size=5`.
+        return any(_wire_value_matches_parameter(parameter, str(key)) for key in value)
+    return False
+
+
+def _path_array_becomes_valid_after_serialization(case: Case) -> bool:
+    """Whether a negative array path parameter, sent comma-joined, splits into a valid array, e.g. `"hello,world"`."""
+    from schemathesis.specs.openapi.adapter.parameters import OpenApiParameter
+
+    meta = case.meta
+    assert meta is not None
+
+    if not meta.is_negative_at(ParameterLocation.PATH):
+        return False
+
+    # If other locations are also negative, the acceptance can't be attributed to the path round-trip.
+    if _has_other_negated_location(case, ParameterLocation.PATH):
+        return False
+
+    container = case.path_parameters or {}
+    operation_container = case.operation.path_parameters
+    for param_name, value in container.items():
+        if param_name not in operation_container or not isinstance(value, str):
+            continue
+        parameter = operation_container.get(param_name)
+        if not isinstance(parameter, OpenApiParameter):
+            continue
+        schema = as_object_schema(parameter.validation_schema)
+        if "array" not in get_type(schema) or parameter.definition.get("style", "simple") != "simple":
+            continue
+        try:
+            validator = parameter.get_validator()
+        except Exception:
+            return True
+        # `unquote` and splitting an empty string keep `str` subclasses, which the validator rejects.
+        items = unquote(str(value)).split(",")
+        if validator.is_valid(items):
+            return True
+        # Items arrive as text, so `18` is the wire form of `[18]` for an integer array.
+        item_types = get_type(schema.get("items", {}))
+        coerced = [coerce_wire_string(item, item_types) for item in items]
+        numbers = [value for value in coerced if value is not None]
+        if len(numbers) == len(coerced) and numeric_wire_value_is_valid(numbers, validator.is_valid):
+            return True
+
+    return False
+
+
+def _declares_type(schema: JsonSchema, name: str) -> bool:
+    declared = maybe_resolve_bundled(schema).get("type") if isinstance(schema, dict) else None
+    return declared == name or isinstance(declared, list) and name in declared
+
+
+def _url_sent_to_operation(response: Response, case: Case) -> ParseResult | None:
+    """The URL the response came from, or `None` if it is not this case's operation, e.g. after a redirect."""
+    request_url = urlparse(response.request.url)
+    try:
+        expected_path = _get_openapi_schema(case).get_full_path(prepare_path(case.path, case.path_parameters))
+    except InvalidSchema:
+        # Path parameters are missing, so the request could not have been sent to this operation.
+        return None
+    if request_url.path != expected_path:
+        return None
+    return request_url
+
+
+def _sent_query_values(response: Response, case: Case) -> dict[str, list[str]] | None:
+    """Parse the query sent, or `None` if the request did not go to this case's operation."""
+    request_url = _url_sent_to_operation(response, case)
+    if request_url is None:
+        return None
+    return parse_qs(request_url.query, keep_blank_values=True)
+
+
+def _query_as_sent(
+    response: Response,
+    case: Case,
+    query: Mapping[str, object],
+    container_schema: dict[str, Any],
+) -> dict[str, object] | None:
+    """Replace generated query values with the sent text wherever the server reads that text as is."""
+    sent_values = _sent_query_values(response, case)
+    if sent_values is None:
+        return None
+    properties = property_schemas(container_schema)
+    required: list[str] = container_schema.get("required", [])
+    sent: dict[str, object] = {}
+    # Iterating the generated query skips keys added outside of generation, e.g. query-based auth.
+    for name, value in query.items():
+        # Values like `[]` or `None` are not sent at all.
+        if name not in sent_values:
+            continue
+        texts = sent_values[name]
+        if name not in properties:
+            # Undeclared names, e.g. `deepObject` members, are read as the text sent.
+            sent[name] = texts[0] if len(texts) == 1 else texts
+            continue
+        # Other types keep their generated value, as the server parses the text back into it.
+        schema = properties[name]
+        is_string = _declares_type(schema, "string") or parameter_types(schema) == ["string"]
+        # Frameworks read a blank non-string value as an absent one, which an optional parameter allows.
+        if texts == [""] and not is_string and name not in required:
+            continue
+        if texts == [""] or is_string:
+            sent[name] = texts[0] if len(texts) == 1 else texts
+        elif len(texts) == 1 and _declares_type(schema, "boolean"):
+            sent[name] = string_to_boolean(texts[0])
+        else:
+            sent[name] = value
+    validator_cls = _get_openapi_schema(case).adapter.jsonschema_validator_cls
+    querystring = next(
+        (parameter.name for parameter in case.operation.query if parameter.definition.get("in") == "querystring"), None
+    )
+    if querystring is not None:
+        # The whole query is the one `querystring` parameter, read as a form.
+        form = properties.get(querystring)
+        bundle = container_schema.get(BUNDLE_STORAGE_KEY)
+        inner = resolve_bundled_ref(form, bundle).get("properties", {}) if isinstance(form, dict) else {}
+        return {querystring: _fold_bracketed_names(sent, inner, validator_cls, container_schema)}
+    return _fold_bracketed_names(sent, properties, validator_cls, container_schema)
+
+
+def _fold_bracketed_names(
+    values: dict[str, object],
+    properties: Mapping[str, JsonSchema],
+    validator_cls: type[jsonschema_rs.Validator],
+    root_schema: JsonSchema,
+) -> dict[str, object]:
+    """Read `name[key]` back into the object property `name`, as `deepObject` sends each member under such a name."""
+    folded: dict[str, object] = {}
+    for wire_name, value in values.items():
+        member = _deep_object_member(wire_name, properties)
+        if member is not None:
+            name, key = member
+            members = folded.setdefault(name, {})
+            if isinstance(members, dict):
+                if isinstance(value, list):
+                    # Servers read one of the repeated values.
+                    validator = make_validator(schema_with_bundle(properties[name], root_schema), validator_cls)
+                    # A value valid alone goes first: `anyOf` reports a bad member at the object, not at the member.
+                    fitting = [item for item in value if validator.is_valid({key: item})] or [
+                        item for item in value if not _has_errors_at(validator, {key: item}, key)
+                    ]
+                    value = fitting[0] if fitting else value
+                members[key] = value
+                continue
+        folded[wire_name] = value
+    return folded
+
+
+def _deep_object_member(wire_name: str, properties: Mapping[str, JsonSchema]) -> tuple[str, str] | None:
+    """The declared object property and member key that a `deepObject` name like `name[key]` is sent under."""
+    name, bracket, rest = wire_name.partition("[")
+    if bracket and rest.endswith("]") and wire_name not in properties and name in properties:
+        return name, rest[:-1]
+    return None
+
+
+def _headers_as_read(headers: Mapping[str, object]) -> dict[str, object]:
+    """Header values as the application reads them: servers drop the spaces and tabs around each value."""
+    return {name: value.strip(" \t") if isinstance(value, str) else value for name, value in headers.items()}
+
+
+def _non_body_negative_values_match_schema(response: Response, case: Case) -> bool:
+    """Whether every negative non-body value still matches its original schema."""
+    meta = case.meta
+    assert meta is not None
+
+    # If body is also negative, this guard does not apply.
+    if meta.is_negative_at(ParameterLocation.BODY):
+        return False
+
+    has_negative = False
+
+    for location in CONCRETE_LOCATIONS:
+        if not meta.is_negative_at(location):
+            continue
+
+        value = case.get_container(location)
+        if not isinstance(value, Mapping):
+            continue
+
+        has_negative = True
+        container = case.operation.get_parameter_set(location)
+        if not container:
+            continue
+        if location == ParameterLocation.QUERY:
+            sent = _query_as_sent(response, case, value, container.schema)
+            if sent is not None:
+                value = sent
+        v = dict(value) if location == ParameterLocation.HEADER else value
+        if isinstance(v, dict):
+            v = plain_str_values(v)
+        if location == ParameterLocation.HEADER:
+            v = _headers_as_read(v)
+        try:
+            if not container.get_strict_validator().is_valid(v):
+                # At least one parameter is invalid
+                return False
+        except Exception:
+            # The validator rejects the schema (e.g. `{,3}`), so validity is unknown; skip this location
+            continue
+
+    return has_negative
+
+
+def _negative_body_replaced_by_caller(ctx: CheckContext, case: Case) -> bool:
+    """Whether the caller sent its own body, so the only invalid part of the case never reached the server."""
+    transport_kwargs = ctx.internals.transport_kwargs
+    if not transport_kwargs or not replaces_body(transport_kwargs):
+        return False
+    meta = case.meta
+    assert meta is not None
+    return not any(
+        component.mode.is_negative
+        for location, component in meta.components.items()
+        if location != ParameterLocation.BODY
+    )
+
+
+@schemathesis.check
+def negative_data_rejection(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    return case.operation.schema.evaluate_negative_data(ctx, response, case)
+
+
+@skips_on_unexpected_http_status
+@requires_case_meta
+def _openapi_negative_data_rejection(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    meta = case.meta
+    assert meta is not None
+
+    config = ctx.config.negative_data_rejection
+
+    if (
+        meta.generation.mode.is_negative
+        and not case.operation.schema.is_response_status_expected(response, config.expected_statuses or [])
+        and not has_only_additional_properties_in_non_body_parameters(case)
+        and not _body_negation_becomes_valid_after_serialization(response, case)
+        and not _body_negation_is_only_forbidden_property(case)
+        and not _single_element_array_becomes_valid_after_serialization(response, case)
+        and not _type_mutations_become_valid_after_serialization(case)
+        and not _path_array_becomes_valid_after_serialization(case)
+        and not _non_body_negative_values_match_schema(response, case)
+        and not _negative_body_replaced_by_caller(ctx, case)
+    ):
+        extra_info = ""
+        phase = meta.phase
+        if phase.data.description:
+            parts: list[str] = []
+            # Special case: CoveragePhaseData descriptions for "Missing" scenarios are already complete
+            if isinstance(phase.data, CoveragePhaseData) and phase.data.scenario in (
+                CoverageScenario.MISSING_PARAMETER,
+                CoverageScenario.OBJECT_MISSING_REQUIRED_PROPERTY,
+            ):
+                extra_info = f"\nInvalid component: {phase.data.description}"
+            else:
+                # "parameter `name` in location - description"; a body omits the name, which is its media type
+                location = phase.data.parameter_location
+                if phase.data.parameter:
+                    names = [phase.data.parameter]
+                elif location is None:
+                    # Each rendered line names its own location, so a flat list of names would mislead.
+                    names = []
+                else:
+                    names = list(dict.fromkeys(m.parameter for m in phase.data.mutations if m.parameter))
+                if location != ParameterLocation.BODY and names:
+                    label = "parameter" if len(names) == 1 else "parameters"
+                    parts.append(f"{label} " + ", ".join(f"`{name}`" for name in names))
+                if location:
+                    parts.append(f"in {location.name.lower()}")
+                if len(phase.data.mutations) > 1:
+                    # Render each mutation on its own indented bullet under the header.
+                    header = " ".join(parts)
+                    body = "\n".join(f"  - {line}" for line in render_mutations(phase.data.mutations))
+                    extra_info = f"\nInvalid component: {header}\n{body}" if header else f"\nInvalid component:\n{body}"
+                else:
+                    # Lowercase first letter of description for consistency
+                    description = phase.data.description[0].lower() + phase.data.description[1:]
+                    parts.append(f"- {description}" if parts else description)
+                    extra_info = "\nInvalid component: " + " ".join(parts)
+        raise AcceptedNegativeData(
+            operation=case.operation.label,
+            message=f"Invalid data should have been rejected\nExpected: {', '.join(config.expected_statuses)}{extra_info}",
+            status_code=response.status_code,
+            expected_statuses=config.expected_statuses,
+        )
+    return None
+
+
+def _collect_declared_properties(
+    schema: JsonSchema, bundle: dict[str, JsonSchema], visited: set[str]
+) -> tuple[set[str], bool]:
+    """Property names declared anywhere in the schema, plus whether extras are already forbidden."""
+    if not isinstance(schema, dict):
+        return set(), False
+    reference = schema.get("$ref")
+    if isinstance(reference, str):
+        target = resolve_bundled_ref(schema, bundle)
+        if reference in visited or target is schema:
+            return set(), False
+        return _collect_declared_properties(target, bundle, visited | {reference})
+    properties = schema.get("properties")
+    declared = set(properties) if isinstance(properties, dict) else set()
+    forbids_extras = schema.get("additionalProperties") is False
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            for branch in branches:
+                branch_declared, branch_forbids = _collect_declared_properties(branch, bundle, visited)
+                declared |= branch_declared
+                forbids_extras = forbids_extras or branch_forbids
+    return declared, forbids_extras
+
+
+def _blamed_body_properties(case: Case, response: Response) -> set[str]:
+    """Top-level body property names the server's own error message pinned the rejection on."""
+    from schemathesis.core.error_feedback.collector import parse_observations
+
+    names: set[str] = set()
+    for observation in parse_observations(operation=case.operation, case=case, response=response):
+        path = observation.parameter_path
+        if observation.location is ParameterLocation.BODY and path and isinstance(path[0], str):
+            names.add(path[0])
+    return names
+
+
+def _contains_nul(value: object) -> bool:
+    """Whether any string key or value in a JSON-shaped value holds a NUL character."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if "\x00" in item:
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+def _additional_properties_hint(case: Case, response: Response) -> str | None:
+    """Return a hint if extra body properties are the likely cause of server rejection."""
+    if not isinstance(case.body, dict):
+        return None
+
+    validator_cls = _get_openapi_schema(case).adapter.jsonschema_validator_cls
+
+    alternative = case.operation.get_body_for_media_type(case.media_type)
+    if alternative is None:
+        return None
+    raw = alternative.raw_schema
+    if not isinstance(raw, dict):
+        return None
+    declared, forbids_extras = _collect_declared_properties(raw, raw.get(BUNDLE_STORAGE_KEY) or {}, set())
+    if forbids_extras:
+        return None
+
+    extra = set(case.body.keys()) - declared
+    if not extra:
+        return None
+    # Many servers reject any string with a NUL character, so the extras are not the only plausible cause.
+    if _contains_nul(case.body):
+        return None
+
+    stripped = {k: v for k, v in case.body.items() if k not in extra}
+    # `format: binary` fields hold raw bytes the JSON Schema validator cannot accept.
+    if contains_binary(stripped):
+        return None
+    validator = try_make_validator(alternative.optimized_schema, validator_cls)
+    # Without a readable schema there is no telling whether the declared properties alone are valid.
+    if validator is None or not validator.is_valid(stripped):
+        return None
+
+    # The server named a declared field and none of the extras, so the extras did not cause the rejection.
+    blamed = _blamed_body_properties(case, response)
+    if blamed & declared and not blamed & extra:
+        return None
+
+    count = len(extra)
+    examples = ", ".join(f"`{k}`" for k in sorted(extra)[:3])
+    if count > 3:
+        examples += f" and {count - 3} more"
+    noun = "property" if count == 1 else "properties"
+    return (
+        f"\nHint: The request body contains {count} additional {noun} not defined in the schema "
+        f"({examples}). The server appears to reject properties the schema allows. "
+        "Declare `additionalProperties: false` if extras are not accepted, or make the server ignore unknown fields."
+    )
+
+
+# Statuses a credential-granting operation may answer to a well-formed request carrying credentials that do not exist.
+CREDENTIAL_REJECTION_STATUSES = frozenset({400, 422})
+
+
+def _token_urls(operation: APIOperation) -> Iterator[str]:
+    for definition in operation.schema.security.security_definitions.values():
+        # Swagger 2.0 puts `tokenUrl` on the scheme; Open API 3 nests it under each flow.
+        token_url = definition.get("tokenUrl")
+        if isinstance(token_url, str):
+            yield token_url
+        flows = definition.get("flows")
+        if isinstance(flows, Mapping):
+            for flow in flows.values():
+                token_url = flow.get("tokenUrl") if isinstance(flow, Mapping) else None
+                if isinstance(token_url, str):
+                    yield token_url
+    for scheme in operation.schema.config.auth.dynamic.schemes.values():
+        yield scheme.path
+
+
+def _grants_credentials(operation: APIOperation) -> bool:
+    """Whether this operation mints credentials, per the schema's own `tokenUrl` or a configured dynamic-auth path."""
+    for token_url in _token_urls(operation):
+        path = urlparse(token_url).path
+        # An empty token URL yields no path, which would otherwise normalize to "/" and claim a root operation.
+        if not path:
+            continue
+        if not path.startswith("/"):
+            path = f"/{path}"
+        # `operation.path` carries no `basePath`, so a prefixed token URL matches on a segment boundary.
+        if path == operation.path or path.endswith(f"/{operation.path.lstrip('/')}"):
+            return True
+    return False
+
+
+@schemathesis.check
+def positive_data_acceptance(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    return case.operation.schema.evaluate_positive_data(ctx, response, case)
+
+
+@skips_on_unexpected_http_status
+@requires_case_meta
+def _openapi_positive_data_acceptance(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    meta = case.meta
+    assert meta is not None
+
+    config = ctx.config.positive_data_acceptance
+
+    if meta.generation.mode.is_positive and not case.operation.schema.is_response_status_expected(
+        response, config.expected_statuses or []
+    ):
+        # A schema promises which requests are well formed, not which credentials exist.
+        if response.status_code in CREDENTIAL_REJECTION_STATUSES and _grants_credentials(case.operation):
+            return None
+        if dispatch_classify_call_outcome(case.operation.schema, case, response) in (
+            CallOutcome.UNREACHABLE,
+            CallOutcome.CONFLICT,
+        ):
+            return None
+        message = f"Valid data should have been accepted\nExpected: {', '.join(config.expected_statuses)}"
+        hint = _additional_properties_hint(case, response)
+        if hint:
+            message += hint
+        raise RejectedPositiveData(
+            operation=case.operation.label,
+            message=message,
+            status_code=response.status_code,
+            allowed_statuses=config.expected_statuses,
+        )
+    return None
+
+
+@schemathesis.check
+@requires_openapi_schema
+def missing_required_header(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    meta = case.meta
+    if meta is None:
+        return None
+    data = meta.phase.data
+    if not isinstance(data, CoveragePhaseData) or is_unexpected_http_status_case(case):
+        return None
+    if (
+        data.parameter
+        and data.parameter_location == ParameterLocation.HEADER
+        and data.scenario == CoverageScenario.MISSING_PARAMETER
+    ):
+        if data.parameter.lower() == "authorization":
+            expected_statuses = frozenset({401})
+            is_expected = response.status_code in expected_statuses
+        else:
+            config = ctx.config.missing_required_header
+            expected_statuses = expand_status_codes(config.expected_statuses or [])
+            is_expected = case.operation.schema.is_response_status_expected(response, config.expected_statuses or [])
+        if not is_expected:
+            # A drawn identifier rarely exists, so the server can reject the request before reading headers.
+            if response.status_code == 404 and _targets_generated_resource(ctx, case.operation):
+                return None
+            sorted_statuses = sorted(expected_statuses)
+            allowed = ", ".join(map(str, sorted_statuses))
+            raise MissingHeaderNotRejected(
+                operation=f"{case.method} {case.path}",
+                header_name=data.parameter,
+                status_code=response.status_code,
+                expected_statuses=sorted_statuses,
+                message=f"Got {response.status_code} when missing required '{data.parameter}' header, expected {allowed}",
+            )
+    return None
+
+
+def _targets_generated_resource(ctx: CheckContext, operation: APIOperation) -> bool:
+    """Whether the resource this request targets was drawn rather than supplied by the user."""
+    if "{" not in operation.path:
+        return False
+    pinned = ctx.internals.override.path_parameters if ctx.internals.override is not None else {}
+    return any(
+        parameter.name not in pinned
+        for parameter in operation.iter_parameters()
+        if parameter.location == ParameterLocation.PATH
+    )
+
+
+@schemathesis.check
+@requires_openapi_schema
+@requires_case_meta
+def unsupported_method(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    meta = case.meta
+    assert meta is not None
+    if not isinstance(meta.phase.data, CoveragePhaseData) or response.request.method == "OPTIONS":
+        return None
+    data = meta.phase.data
+    if data.scenario == CoverageScenario.UNSPECIFIED_HTTP_METHOD:
+        if response.status_code != 405:
+            # Drawn path ids rarely exist, and routing answers 404 before method dispatch can answer 405.
+            if response.status_code == 404 and _targets_generated_resource(ctx, case.operation):
+                return None
+            from schemathesis.specs.openapi.adapter.security import declares_security
+
+            # Most frameworks authenticate before method dispatch, so protected operations answer 401/403 instead.
+            if response.status_code in AUTH_REJECTION_STATUSES and declares_security(case.operation):
+                return None
+            # Rate limiters usually run as middleware ahead of routing and throttle every method alike.
+            if response.status_code == 429:
+                return None
+            raise UnsupportedMethodResponse(
+                operation=case.operation.label,
+                method=cast(str, response.request.method),
+                status_code=response.status_code,
+                failure_reason="wrong_status",
+                message=f"Unsupported method {response.request.method} returned {response.status_code}, expected 405 Method Not Allowed\n\nReturn 405 for methods not listed in the OpenAPI spec",
+            )
+
+        allow_header = response.headers.get("allow")
+        if not allow_header:
+            raise UnsupportedMethodResponse(
+                operation=case.operation.label,
+                method=cast(str, response.request.method),
+                status_code=response.status_code,
+                allow_header_present=False,
+                failure_reason="missing_allow_header",
+                message=f"{response.request.method} returned 405 without required `Allow` header\n\nAdd `Allow` header listing supported methods (required by RFC 9110)",
+            )
+    return None
+
+
+# `HEAD` and `OPTIONS` are commonly handled by the HTTP framework rather than declared in the schema.
+IMPLICIT_METHODS = frozenset({"head", "options"})
+
+
+@schemathesis.check
+@requires_openapi_schema
+def allow_header_conformance(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    if response.request.method != "OPTIONS":
+        return None
+    values = response.headers.get("allow")
+    if not values:
+        return None
+    allow_header = ", ".join(values)
+    advertised = {method.strip().lower() for method in allow_header.split(",") if method.strip()}
+    if not advertised:
+        return None
+    declared = {method.lower() for method in case.operation.schema[case.operation.path]}
+    # Templated paths matching the same URL may add methods, but a router that prefers the exact path need not list them.
+    routed = declared | declared_methods(case.operation, case.formatted_path)
+    missing = sorted(declared - advertised - IMPLICIT_METHODS)
+    undocumented = sorted(advertised - routed - IMPLICIT_METHODS)
+    if not missing and not undocumented:
+        return None
+    parts = []
+    if missing:
+        parts.append(f"Missing documented methods: {', '.join(method.upper() for method in missing)}")
+    if undocumented:
+        parts.append(f"Undocumented methods advertised: {', '.join(method.upper() for method in undocumented)}")
+    raise AllowHeaderMismatch(
+        operation=case.operation.label,
+        allow_header=allow_header,
+        missing_methods=[method.upper() for method in missing],
+        undocumented_methods=[method.upper() for method in undocumented],
+        message=f"`Allow: {allow_header}` does not match the schema. {'. '.join(parts)}\n\nList exactly the methods this resource supports in `Allow`",
+    )
+
+
+def has_only_additional_properties_in_non_body_parameters(case: Case) -> bool:
+    # Whether the only negation is extra query, header or cookie properties, which apps often ignore for compatibility
+    from schemathesis.specs.openapi.schemas import OpenApiSchema
+
+    meta = case.meta
+    if meta is None or not isinstance(case.operation.schema, OpenApiSchema):
+        # Ignore manually created cases
+        return False
+    # Component modes turn negative on any negation attempt, even one that fell back to positive; mutations are exact.
+    phase_data = meta.phase.data
+    if isinstance(phase_data, FuzzingPhaseData) and phase_data.mutations:
+        targeted = {phase_data.parameter_location, *(mutation.parameter_location for mutation in phase_data.mutations)}
+        if ParameterLocation.BODY in targeted or ParameterLocation.PATH in targeted:
+            return False
+    elif (ParameterLocation.BODY in meta.components and meta.components[ParameterLocation.BODY].mode.is_negative) or (
+        ParameterLocation.PATH in meta.components and meta.components[ParameterLocation.PATH].mode.is_negative
+    ):
+        # Body or path negations always imply other negations
+        return False
+    validator_cls = case.operation.schema.adapter.jsonschema_validator_cls
+    for location in (ParameterLocation.QUERY, ParameterLocation.HEADER, ParameterLocation.COOKIE):
+        meta_for_location = meta.components.get(location)
+        value = case.get_container(location)
+        if isinstance(value, Mapping) and location == ParameterLocation.HEADER:
+            value = _headers_as_read(value)
+        if isinstance(value, Mapping) and meta_for_location is not None and meta_for_location.mode.is_negative:
+            container = case.operation.get_parameter_set(location)
+            schema = container.schema
+            properties = property_schemas(schema)
+
+            if _has_serialization_sensitive_types(properties, container):
+                # Wire-serialized arrays and objects can't be re-validated, so only mutation metadata can tell.
+                if isinstance(phase_data, (FuzzingPhaseData, StatefulPhaseData)) and any(
+                    _negates_declared_parameter(mutation, location, properties) for mutation in phase_data.mutations
+                ):
+                    return False
+                # Coverage negates one parameter at a time; a scalar one reaches the wire as generated.
+                if (
+                    isinstance(phase_data, CoveragePhaseData)
+                    and phase_data.parameter_location == location
+                    and phase_data.parameter is not None
+                    and phase_data.parameter in container
+                    and not _allows_container_type(properties.get(phase_data.parameter, {}))
+                ):
+                    return False
+                continue
+
+            try:
+                value_without_additional_properties = {
+                    k: _boolean_from_wire_spelling(v, properties.get(k, {}), validator_cls)
+                    for k, v in value.items()
+                    if k in container
+                }
+                if isinstance(phase_data, (FuzzingPhaseData, StatefulPhaseData)):
+                    # Generated nulls are sent as the text `null`, but in a mutated parameter it may be a negated string.
+                    mutated = {
+                        mutation.parameter
+                        for mutation in phase_data.mutations
+                        if mutation.parameter_location == location
+                    }
+                    for name, item in value_without_additional_properties.items():
+                        if (
+                            name not in mutated
+                            and isinstance(item, str)
+                            and reads_as_null(item, make_validator(properties.get(name, {}), validator_cls).is_valid)
+                        ):
+                            value_without_additional_properties[name] = None
+                is_valid = make_validator(schema, validator_cls).is_valid(value_without_additional_properties)
+            except Exception:
+                # A pattern valid in Python but not in ECMA 262 leaves validity unknown; skip this location
+                continue
+            if not is_valid:
+                # Other types of negation found
+                return False
+    # Only additional properties are added
+    return True
+
+
+def _negates_declared_parameter(
+    mutation: Mutation, location: ParameterLocation, properties: Mapping[str, JsonSchema]
+) -> bool:
+    """Whether `mutation` invalidates a declared parameter in a way that survives wire serialization."""
+    if mutation.parameter_location != location or mutation.parameter is None:
+        return False
+    if not _allows_container_type(properties.get(mutation.parameter, {})):
+        return True
+    # Other types arrive as a string that reads as a one-element array, and an empty value is sent as no value.
+    return mutation.operator != OperatorKind.CHANGE_TYPE and "required" not in mutation.keywords
+
+
+def _boolean_from_wire_spelling(
+    value: object, schema: JsonSchema, validator_cls: type[jsonschema_rs.Validator]
+) -> object:
+    """Booleans reach the check spelled as the wire sends them, so read spellings like `true`, `0`, or `yes` back."""
+    # A schema that admits strings may also admit booleans, e.g. through `allowEmptyValue`; a valid string stays one.
+    if (
+        isinstance(value, str)
+        and "boolean" in get_type(schema)
+        and not make_validator(schema, validator_cls).is_valid(value)
+    ):
+        return string_to_boolean(value)
+    return value
+
+
+def _has_serialization_sensitive_types(properties: Mapping[str, JsonSchema], container: OpenApiParameterSet) -> bool:
+    """Whether a declared parameter admits arrays or objects, which are sent as strings the original schema rejects."""
+    return any(
+        _allows_container_type(prop_schema) for prop_name, prop_schema in properties.items() if prop_name in container
+    )
+
+
+def _allows_container_type(schema: JsonSchema) -> bool:
+    """Whether a parameter schema admits arrays or objects."""
+    types = parameter_types(schema)
+    return "array" in types or "object" in types
+
+
+# Methods that read, modify in place or remove, so cannot re-create a resource; POST, PUT and custom verbs can.
+_NON_CREATION_METHODS = frozenset(("get", "head", "options", "query", "delete", "patch"))
+
+
+def _resource_recreated_after_delete(
+    ctx: CheckContext,
+    *,
+    delete_case_id: str,
+    current_case_id: str,
+    delete_path: ResourcePath,
+) -> bool:
+    """Whether a successful creation on a prefix of the DELETE path ran between the DELETE and the current case.
+
+    Covers every recorded case in order, so circular links (DELETE then POST) and root POSTs reusing an id count.
+    """
+    found_delete = False
+    for case in ctx.internals.find_all_cases():
+        if case.id == delete_case_id:
+            found_delete = True
+            continue
+        if not found_delete:
+            continue
+        if case.id == current_case_id:
+            return False
+        resp = ctx.internals.find_response(case_id=case.id)
+        if (
+            case.operation.method.lower() not in _NON_CREATION_METHODS
+            and resp is not None
+            and 200 <= resp.status_code < 300
+            and _is_prefix_operation(
+                ResourcePath(case.path, case.path_parameters or {}),
+                delete_path,
+            )
+        ):
+            return True
+    return False
+
+
+def _created_a_resource(*, parent: Case, parent_response: Response, case: Case) -> bool:
+    """Whether a successful POST created the resource the follow-up reads.
+
+    A POST to a collection does; one to the item URI may be a rename or an action, so it needs 201 or `Location`.
+    """
+    if len(parent.path.rstrip("/").split("/")) < len(case.path.rstrip("/").split("/")):
+        return True
+    return parent_response.status_code == 201 or "location" in parent_response.headers
+
+
+def _stale_cache_hint(response: Response) -> str:
+    # A shared cache can keep serving the pre-write state, so the failure may belong to the intermediary, not the API.
+    age = response.headers.get("age", [""])[0]
+    if age.isascii() and age.isdigit() and int(age) > 0:
+        return f"\n\nThe response came from a cache (`Age: {age}`) and may be stale"
+    x_cache = response.headers.get("x-cache", [""])[0]
+    if "HIT" in x_cache.upper():
+        return f"\n\nThe response came from a cache (`X-Cache: {x_cache}`) and may be stale"
+    return ""
+
+
+@schemathesis.check
+@requires_openapi_schema
+@skips_on_unexpected_http_status
+def use_after_free(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    # Only 2xx and 3xx show a successful read; other statuses are request issues or server errors
+    if not (200 <= response.status_code < 400):
+        return None
+
+    # DELETE is idempotent (RFC 7231, sections 4.2.2 and 4.3.5): a repeated DELETE may return 200/204, not 404.
+    if case.operation.method.lower() == "delete":
+        return None
+
+    # PUT, POST and other creating verbs re-create the resource, so success is no use-after-free.
+    if case.operation.method.lower() not in _NON_CREATION_METHODS:
+        return None
+
+    for related_case in ctx.internals.find_related(case_id=case.id):
+        parent = ctx.internals.find_parent(case_id=related_case.id)
+        if not parent:
+            continue
+
+        parent_response = ctx.internals.find_response(case_id=parent.id)
+
+        # Only a successful DELETE frees the resource; a 5xx or 404 leaves it intact.
+        delete_response = ctx.internals.find_response(case_id=related_case.id)
+        if (
+            related_case.operation.method.lower() == "delete"
+            and parent_response is not None
+            and 200 <= parent_response.status_code < 300
+            and delete_response is not None
+            and 200 <= delete_response.status_code < 300
+            and related_case.path_parameters
+        ):
+            # A DELETE without path parameters targets a collection, so a later read on that path is a list read.
+            delete_path = ResourcePath(related_case.path, related_case.path_parameters or {})
+            if _is_prefix_operation(
+                delete_path,
+                ResourcePath(case.path, case.path_parameters or {}),
+            ):
+                recreated = _resource_recreated_after_delete(
+                    ctx,
+                    delete_case_id=related_case.id,
+                    current_case_id=case.id,
+                    delete_path=delete_path,
+                )
+                if recreated:
+                    continue
+                free = f"{related_case.operation.method.upper()} {prepare_path(related_case.path, related_case.path_parameters)}"
+                usage = f"{case.operation.method.upper()} {prepare_path(case.path, case.path_parameters)}"
+                reason = http.client.responses.get(response.status_code, "Unknown")
+                raise UseAfterFree(
+                    operation=related_case.operation.label,
+                    message=(
+                        "The API did not return a `HTTP 404 Not Found` response "
+                        f"(got `HTTP {response.status_code} {reason}`) for a resource that was previously deleted.\n\nThe resource was deleted with `{free}`"
+                        f"{_stale_cache_hint(response)}"
+                    ),
+                    free=free,
+                    usage=usage,
+                    deleted_case_id=related_case.id,
+                )
+
+    return None
+
+
+@schemathesis.check
+@requires_openapi_schema
+@skips_on_unexpected_http_status
+def ensure_resource_availability(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    # Only 404 signals a missing resource; 400/422 are validation, 401/403 auth and 409 conflict errors
+    if response.status_code != 404:
+        return None
+
+    parent = ctx.internals.find_parent(case_id=case.id)
+    if parent is None:
+        return None
+    parent_response = ctx.internals.find_response(case_id=parent.id)
+    if parent_response is None:
+        return None
+
+    if not (
+        parent.operation.method.upper() == "POST"
+        and 200 <= parent_response.status_code < 400
+        and _is_prefix_operation(
+            ResourcePath(parent.path, parent.path_parameters or {}),
+            ResourcePath(case.path, case.path_parameters or {}),
+        )
+        and _created_a_resource(parent=parent, parent_response=parent_response, case=case)
+    ):
+        return None
+
+    # Check if all parameters come from links
+    overrides = case._override
+    overrides_all_parameters = True
+    for parameter in case.operation.iter_parameters():
+        container = parameter.location.container_name
+        if parameter.name not in getattr(overrides, container, {}):
+            overrides_all_parameters = False
+            break
+    if not overrides_all_parameters:
+        return None
+    # A generated body field can name what is missing, e.g. ids of children to delete
+    body = case.body
+    if body is not NOT_SET and not (isinstance(body, Mapping) and body.keys() <= overrides.body.keys()):
+        return None
+
+    # Any successful DELETE of this resource counts, not only those under the current root
+    if ctx.internals.recorder is not None and resource_was_deleted(ctx.internals.recorder, case, created_by=parent.id):
+        # The resource was deleted, so 404 is expected
+        return None
+
+    created_with = parent.operation.label
+    not_available_with = case.operation.label
+    reason = http.client.responses.get(response.status_code, "Unknown")
+    raise EnsureResourceAvailability(
+        operation=created_with,
+        message=(
+            f"The API returned `{response.status_code} {reason}` for a resource that was just created.\n\n"
+            f"Created with      : `{created_with}`\n"
+            f"Not available with: `{not_available_with}`"
+            f"{_stale_cache_hint(response)}"
+        ),
+        created_with=created_with,
+        not_available_with=not_available_with,
+    )
+
+
+class AuthKind(enum.StrEnum):
+    EXPLICIT = "explicit"
+    GENERATED = "generated"
+
+
+@schemathesis.check
+def ignored_auth(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    """Check if an operation declares authentication as a requirement but does not enforce it."""
+    return case.operation.schema.evaluate_auth(ctx, response, case)
+
+
+@skips_on_unexpected_http_status
+def _openapi_ignored_auth(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    from schemathesis.specs.openapi.adapter.security import has_effective_optional_auth
+
+    operation = case.operation
+    if has_effective_optional_auth(operation, operation.schema.raw_schema):
+        return True
+    # An invalid path parameter can miss the operation's route entirely, so the response says nothing about its auth.
+    if case.meta is not None and case.meta.is_negative_at(ParameterLocation.PATH):
+        return None
+    security_parameters = get_security_parameters(case.operation)
+    if security_parameters and 200 <= response.status_code < 300:
+        # Probes can't remove credentials the schema doesn't declare, so their outcome proves nothing
+        if _has_undeclared_explicit_authorization(ctx, response, security_parameters):
+            return None
+        auth = _contains_auth(ctx, case, response, security_parameters)
+        # Without valid credentials, a redirect elsewhere (e.g. to a sign-in page) is how the server refuses.
+        if auth != AuthKind.EXPLICIT and _url_sent_to_operation(response, case) is None:
+            return None
+        if auth == AuthKind.EXPLICIT:
+            enforced = ctx.auth_enforced_operations
+            # Enforcement is a property of the operation, so one confirmation per run is enough.
+            if enforced is not None and case.operation.label in enforced:
+                return None
+            # Explicit auth should be valid, so probe without it and with invalid values
+            no_auth_case = remove_auth(case, security_parameters)
+            no_auth_response = send_probe(ctx, case, no_auth_case)
+            if not _enforces_auth(no_auth_response, response):
+                _raise_no_auth_error(no_auth_response, no_auth_case, AuthScenario.NO_AUTH)
+            for parameter in security_parameters:
+                invalid_auth_case = remove_auth(case, security_parameters)
+                set_auth_for_case(invalid_auth_case, parameter)
+                invalid_auth_response = send_probe(ctx, case, invalid_auth_case)
+                if not _enforces_auth(invalid_auth_response, response):
+                    _raise_no_auth_error(invalid_auth_response, invalid_auth_case, AuthScenario.INVALID_AUTH)
+            if enforced is not None:
+                enforced.add(case.operation.label)
+        elif auth == AuthKind.GENERATED:
+            # Generated auth is likely invalid, so this request should have failed
+            _raise_no_auth_error(response, case, AuthScenario.GENERATED_AUTH)
+        else:
+            # Successful response when there is no auth
+            _raise_no_auth_error(response, case, AuthScenario.NO_AUTH)
+    return None
+
+
+@schemathesis.check
+@requires_openapi_schema
+def object_level_authorization(ctx: CheckContext, response: Response, case: Case) -> bool | None:
+    """Check that one identity cannot read an object another identity created."""
+    from schemathesis.specs.openapi.object_authorization import check_object_level_authorization
+
+    check_object_level_authorization(ctx, response, case)
+    return None
+
+
+def _has_undeclared_explicit_authorization(
+    ctx: CheckContext, response: Response, security_parameters: list[SecurityParameter]
+) -> bool:
+    if any(p.location == ParameterLocation.HEADER and p.name.lower() == "authorization" for p in security_parameters):
+        return False
+    sources = [
+        ctx.internals.headers,
+        ctx.internals.override.headers if ctx.internals.override else None,
+        response._override.headers if response._override else None,
+    ]
+    return any(headers is not None and _has_header(headers, "Authorization") for headers in sources)
+
+
+def _has_header(headers: Mapping[str, Any], name: str) -> bool:
+    return any(key.lower() == name.lower() for key in headers)
+
+
+def _enforces_auth(response: Response, authenticated: Response) -> bool:
+    if response.status_code in AUTH_REJECTION_STATUSES or 300 <= response.status_code < 400:
+        return True
+    # Session-based auth redirects to a sign-in page; a followed redirect ends on a different path.
+    return urlparse(response.request.url).path != urlparse(authenticated.request.url).path
+
+
+def _raise_no_auth_error(response: Response, case: Case, auth: AuthScenario) -> NoReturn:
+    reason = http.client.responses.get(response.status_code, "Unknown")
+    accepted = 200 <= response.status_code < 300
+
+    if auth == AuthScenario.NO_AUTH:
+        title = (
+            "API accepts requests without authentication"
+            if accepted
+            else "Unexpected response to a request without authentication"
+        )
+        detail = None
+    elif auth == AuthScenario.INVALID_AUTH:
+        title = "API accepts invalid authentication" if accepted else "Unexpected response to invalid authentication"
+        detail = "invalid credentials provided"
+    else:
+        title = "API accepts invalid authentication"
+        detail = "generated auth likely invalid"
+
+    message = f"Expected 401 or 403, got `{response.status_code} {reason}` for `{case.operation.label}`"
+    if detail is not None:
+        message = f"{message} ({detail})"
+
+    raise IgnoredAuth(
+        operation=case.operation.label,
+        message=message,
+        scenario=auth,
+        title=title,
+        case_id=case.id,
+    )
+
+
+def _contains_auth(
+    ctx: CheckContext, case: Case, response: Response, security_parameters: list[SecurityParameter]
+) -> AuthKind | None:
+    """Whether a request has authentication declared in the schema."""
+    from requests.cookies import RequestsCookieJar
+
+    internals = ctx.internals
+    # Auth from the `auth` option, a custom auth, or passed to the call (`auth` or `session.auth`) is always explicit
+    if internals.auth is not None or case._has_explicit_auth or response._explicit_auth:
+        return AuthKind.EXPLICIT
+    request = response.request
+    parsed = urlparse(request.url)
+    query = parse_qs(parsed.query)  # type: ignore[type-var]
+    # Load the `Cookie` header separately, because it is possible that `request._cookies` and the header are out of sync
+    header_cookies: SimpleCookie = SimpleCookie()
+    raw_cookie = request.headers.get("Cookie")
+    if raw_cookie is not None:
+        try:
+            header_cookies.load(raw_cookie)
+        except CookieError:
+            # Generated values may render a header the stdlib parser rejects; fall back to the cookie jar.
+            header_cookies = SimpleCookie()
+
+    def has_header(p: SecurityParameter) -> bool:
+        return p.location == ParameterLocation.HEADER and p.name in request.headers
+
+    def has_query(p: SecurityParameter) -> bool:
+        return p.location == ParameterLocation.QUERY and p.name in query
+
+    def has_cookie(p: SecurityParameter) -> bool:
+        cookies = cast(RequestsCookieJar, request._cookies)  # type: ignore[attr-defined]
+        return p.location == ParameterLocation.COOKIE and (p.name in cookies or p.name in header_cookies)
+
+    for parameter in security_parameters:
+        name = parameter.name
+        if has_header(parameter):
+            if (
+                # Explicit CLI headers
+                (internals.headers is not None and name in internals.headers)
+                # Other kinds of overrides
+                or (internals.override and _has_header(internals.override.headers, name))
+                or (response._override and _has_header(response._override.headers, name))
+            ):
+                return AuthKind.EXPLICIT
+            return AuthKind.GENERATED
+        if has_cookie(parameter):
+            for headers in [
+                internals.headers,
+                (internals.override.headers if internals.override else None),
+                (response._override.headers if response._override else None),
+            ]:
+                if headers is not None and "Cookie" in headers:
+                    jar = cast(RequestsCookieJar, headers["Cookie"])
+                    if name in jar:
+                        return AuthKind.EXPLICIT
+
+            if (internals.override and name in internals.override.cookies) or (
+                response._override and name in response._override.cookies
+            ):
+                return AuthKind.EXPLICIT
+            return AuthKind.GENERATED
+        if has_query(parameter):
+            transport_params = internals.transport_kwargs.get("params") if internals.transport_kwargs else None
+            if (
+                (internals.override and name in internals.override.query)
+                or (response._override and name in response._override.query)
+                or (isinstance(transport_params, dict) and name in transport_params)
+            ):
+                return AuthKind.EXPLICIT
+            return AuthKind.GENERATED
+
+    return None
+
+
+@dataclass
+class ResourcePath:
+    """A path to a resource with variables."""
+
+    value: str
+    variables: dict[str, str]
+
+    __slots__ = ("value", "variables")
+
+    def render(self, segment: str) -> str:
+        # Segments may mix variables with literal text, like `{id}:cancel` or `{name}.{ext}`.
+        return _PATH_VARIABLE.sub(lambda match: str(self.variables[match.group(1)]), segment)
+
+
+_PATH_VARIABLE = re.compile(r"\{([^{}]+)\}")
+
+
+def _is_prefix_operation(lhs: ResourcePath, rhs: ResourcePath) -> bool:
+    lhs_parts = lhs.value.rstrip("/").split("/")
+    rhs_parts = rhs.value.rstrip("/").split("/")
+
+    if len(lhs_parts) > len(rhs_parts):
+        return False
+
+    for left, right in zip(lhs_parts, rhs_parts, strict=False):
+        if "{" in left and "{" in right:
+            resource = lhs.render(left)
+            target = rhs.render(right)
+            # A custom method like `{id}:cancel` acts on the resource named before the colon.
+            if target != resource and not target.startswith(f"{resource}:"):
+                return False
+        elif left != right and left.rstrip("s") != right.rstrip("s"):
+            return False
+
+    return True
+
+
+def resource_was_deleted(recorder: RecordedScenario, case: Case, *, created_by: str | None = None) -> bool:
+    """Whether a successful earlier request in the scenario removed this case's resource.
+
+    A DELETE covers paths below its target; other unsafe verbs count only on the resource URI, never its creator.
+    """
+    case_path = ResourcePath(case.path, case.path_parameters or {})
+    for prior_case in recorder.find_all_cases():
+        if prior_case.id in (case.id, created_by):
+            continue
+        method = prior_case.operation.method.upper()
+        if method in SAFE_METHODS:
+            continue
+        prior_response = recorder.find_response(case_id=prior_case.id)
+        if prior_response is None or not (200 <= prior_response.status_code < 300):
+            continue
+        prior_path = ResourcePath(prior_case.path, prior_case.path_parameters or {})
+        if method == "DELETE":
+            if _is_prefix_operation(prior_path, case_path):
+                return True
+        elif prior_case.path == case.path and _is_prefix_operation(prior_path, case_path):
+            return True
+    return False

@@ -1,0 +1,14 @@
+Exit code: 2
+---
+Stdout:
+Schemathesis dev
+━━━━━━━━━━━━━━━━
+
+❌  Failed to load configuration file from config.toml
+
+The loaded configuration is incorrect
+
+Error in [parameters] section:
+  Type error:
+
+  - 'id' -> Dates and times are not supported, but got date: 1979-05-27. Quote the value to pass it as a string.

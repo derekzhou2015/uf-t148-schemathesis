@@ -1,0 +1,142 @@
+"""Runtime expressions.
+
+https://swagger.io/docs/specification/links/#runtime-expressions
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from schemathesis.core import NOT_SET
+from schemathesis.core.deserialization import DeserializationContext, deserialize_response
+from schemathesis.core.transforms import (
+    UNRESOLVABLE,
+    Unresolvable,
+    resolve_pointer_all,
+    to_wire_text,
+    whole_float_as_integer,
+)
+from schemathesis.generation.stateful.state_machine import StepOutput
+from schemathesis.specs.openapi.expressions import lexer, nodes, parser
+from schemathesis.specs.openapi.expressions.errors import RuntimeExpressionError
+from schemathesis.specs.openapi.expressions.nodes import BodyResponse
+
+__all__ = ["MultiMatch", "lexer", "nodes", "parser"]
+
+
+@dataclass(slots=True)
+class MultiMatch:
+    """Multiple wildcard candidates; the substitution layer picks one via `draw(sampled_from(...))`."""
+
+    values: list[Any]
+
+
+def evaluate(expr: Any, output: StepOutput, evaluate_nested: bool = False) -> Any:
+    if isinstance(expr, (dict, list)) and evaluate_nested:
+        return _evaluate_nested(expr, output, _evaluate_nested_value)
+    if not isinstance(expr, str):
+        # Can be a non-string constant
+        return expr
+    parts = [whole_float_as_integer(node.evaluate(output)) for node in parser.parse(expr)]
+    if len(parts) == 1:
+        return parts[0]  # keep the return type the same as the internal value type
+    if any(isinstance(part, Unresolvable) for part in parts):
+        return UNRESOLVABLE
+    return "".join(str(part) for part in parts if part is not None)
+
+
+def evaluate_wildcard(expr: Any, output: StepOutput) -> Any:
+    """Evaluate `expr` with `*` pointer segments as wildcards: one value, a `MultiMatch`, or `UNRESOLVABLE` if none.
+
+    Handles only single-node `$response.body#/.../*/...` expressions; request bodies are evaluated per value.
+    """
+    if isinstance(expr, (dict, list)):
+        return _evaluate_nested(expr, output, evaluate_wildcard)
+    if not isinstance(expr, str) or "/*" not in expr:
+        return evaluate(expr, output)
+    [node] = parser.parse(expr)
+    assert isinstance(node, BodyResponse) and node.pointer is not None
+    response = output.response
+    content_type = nodes.link_media_type(response)
+    context = DeserializationContext(operation=output.case.operation, case=output.case)
+    document = deserialize_response(response, content_type, context=context)
+    matches = resolve_pointer_all(document, node.pointer[1:])
+    if isinstance(matches, list):
+        matches = [whole_float_as_integer(match) for match in matches]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            return MultiMatch(matches)
+    return UNRESOLVABLE
+
+
+def prefer_recorded(value: object, recorded: object) -> object:
+    """`value` with each wildcard match narrowed to `recorded` when it is among the matches, else to the first one."""
+    if isinstance(value, MultiMatch):
+        return recorded if recorded in value.values else value.values[0]
+    if isinstance(value, dict):
+        fields = recorded if isinstance(recorded, dict) else {}
+        return {key: prefer_recorded(item, fields.get(key, NOT_SET)) for key, item in value.items()}
+    if isinstance(value, list):
+        items = recorded if isinstance(recorded, list) else []
+        return [
+            prefer_recorded(item, items[index] if index < len(items) else NOT_SET) for index, item in enumerate(value)
+        ]
+    return value
+
+
+def body_pointers(expressions: object) -> list[str]:
+    """JSON Pointers into the parent's response body that link expressions, possibly nested, extract from."""
+    pointers: list[str] = []
+    pending = [expressions]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str):
+            try:
+                parsed = parser.parse(item)
+            except RuntimeExpressionError:
+                continue
+            pointers.extend(
+                node.pointer[1:] for node in parsed if isinstance(node, nodes.BodyResponse) and node.pointer
+            )
+    return pointers
+
+
+def _evaluate_nested_value(expr: Any, output: StepOutput) -> Any:
+    return evaluate(expr, output, evaluate_nested=True)
+
+
+def _evaluate_nested(
+    expr: dict[str, Any] | list, output: StepOutput, evaluate_value: Callable[[Any, StepOutput], Any]
+) -> Any:
+    if isinstance(expr, dict):
+        result_dict = {}
+        for key, value in expr.items():
+            new_key = _evaluate_object_key(key, output)
+            if new_key is UNRESOLVABLE:
+                return new_key
+            new_value = evaluate_value(value, output)
+            if new_value is UNRESOLVABLE:
+                return new_value
+            result_dict[new_key] = new_value
+        return result_dict
+    result_list = []
+    for item in expr:
+        new_value = evaluate_value(item, output)
+        if new_value is UNRESOLVABLE:
+            return new_value
+        result_list.append(new_value)
+    return result_list
+
+
+def _evaluate_object_key(key: str, output: StepOutput) -> Any:
+    evaluated = evaluate(key, output)
+    if evaluated is UNRESOLVABLE:
+        return evaluated
+    return to_wire_text(evaluated)

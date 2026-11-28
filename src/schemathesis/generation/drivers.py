@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+import warnings
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Protocol
+
+from hypothesis.errors import Unsatisfiable
+from jsonschema_rs import ValidationError
+
+from schemathesis import auths
+from schemathesis.config import GenerationConfig
+from schemathesis.core import INJECTED_PATH_PARAMETER_KEY, NOT_SET
+from schemathesis.core.errors import (
+    SERIALIZERS_SUGGESTION_MESSAGE,
+    InvalidHeadersExample,
+    InvalidRegexPattern,
+    InvalidSchema,
+    SerializationNotPossible,
+    UnresolvableReference,
+    is_regex_validation_error,
+)
+from schemathesis.core.parameters import ParameterLocation
+from schemathesis.generation import GenerationMode
+from schemathesis.generation._hooks import case_hook_dispatchers
+from schemathesis.generation.case import adjust_urlencoded_payload, find_invalid_headers
+from schemathesis.generation.coverage import GenerationSession
+from schemathesis.generation.hypothesis.examples import add_single_example, generate_one
+from schemathesis.generation.hypothesis.reporting import GENERIC_UNSATISFIABLE_MESSAGE
+from schemathesis.generation.meta import CoveragePhaseData, TestPhase
+from schemathesis.hooks import (
+    HookContext,
+    HookDispatcher,
+    dispatch_before_add_examples,
+)
+
+if TYPE_CHECKING:
+    from schemathesis.auths import AuthStorage
+    from schemathesis.config import ProjectConfig
+    from schemathesis.generation.case import Case
+    from schemathesis.generation.feedback import FeedbackSources
+    from schemathesis.generation.overrides import Override
+    from schemathesis.schemas import APIOperation
+    from schemathesis.transport import BaseTransport
+
+
+@dataclass(slots=True)
+class Controller:
+    """Side channel of a case generator: setup errors to report after iteration, media types dropped during it."""
+
+    deferred_errors: list[Exception] = field(default_factory=list)
+    unserializable_media_types: set[str] = field(default_factory=set)
+
+
+class CaseGenerator(Protocol):
+    """Progressive source of test cases for a single API operation."""
+
+    @property
+    def operation(self) -> APIOperation: ...  # pragma: no cover
+
+    @property
+    def controller(self) -> Controller: ...  # pragma: no cover
+
+    def __iter__(self) -> Iterator[Case]: ...  # pragma: no cover
+
+
+def _apply_filter_and_map_hooks(
+    case: Case, dispatchers: list[HookDispatcher], hook_context: HookContext
+) -> Case | None:
+    """Run `filter_case` then `map_case` per dispatcher in turn; return `None` when filtered out."""
+    for dispatcher in dispatchers:
+        for hook in dispatcher.applicable("filter_case", hook_context):
+            if not hook(hook_context, case):
+                return None
+        for hook in dispatcher.applicable("map_case", hook_context):
+            case = hook(hook_context, case)
+    return case
+
+
+def without_unserializable_payload(case: Case, transport: BaseTransport, unserializable: set[str]) -> Case | None:
+    """`case` stripped of a payload nothing can serialize, or `None` when it cannot be sent without one.
+
+    Every media type that forced the payload out is recorded in `unserializable`.
+    """
+    if not case.media_type or transport.get_first_matching_media_type(case.media_type) is not None:
+        return case
+    unserializable.add(case.media_type)
+    meta = case.meta
+    # A negative case aimed elsewhere still carries its violation bodiless, but a positive one
+    # asserts that this very payload is accepted.
+    if (
+        meta is None
+        or not isinstance(meta.phase.data, CoveragePhaseData)
+        or meta.phase.data.parameter_location == ParameterLocation.BODY
+        or meta.generation.mode != GenerationMode.NEGATIVE
+    ):
+        return None
+    case.media_type = None
+    case.body = NOT_SET
+    return case
+
+
+def missing_path_parameters_error(operation: APIOperation) -> InvalidSchema | None:
+    """The schema error for path parameters the schema uses in its path but never defines."""
+    injected = [
+        parameter.name
+        for parameter in operation.path_parameters
+        if parameter.definition.get(INJECTED_PATH_PARAMETER_KEY)
+    ]
+    if not injected:
+        return None
+    names = ", ".join(f"'{name}'" for name in injected)
+    plural = "s" if len(injected) > 1 else ""
+    verb = "are" if len(injected) > 1 else "is"
+    return InvalidSchema(f"Path parameter{plural} {names} {verb} not defined")
+
+
+def _capture_missing_path_parameters(operation: APIOperation, controller: Controller) -> None:
+    # Schema-injected path parameter placeholders surface as a deferred schema error.
+    error = missing_path_parameters_error(operation)
+    if error is not None:
+        controller.deferred_errors.append(error)
+
+
+class CoverageGenerator:
+    """Yield Coverage-phase cases for one operation, applying hooks, auth, and overrides."""
+
+    def __init__(
+        self,
+        *,
+        operation: APIOperation,
+        generation_modes: list[GenerationMode],
+        generation_config: GenerationConfig,
+        auth_storage: AuthStorage | None,
+        override: Override,
+        feedback: FeedbackSources,
+        session: GenerationSession | None = None,
+        hooks: HookDispatcher | None = None,
+    ) -> None:
+        self._operation = operation
+        self._generation_modes = generation_modes
+        self._generation_config = generation_config
+        self._auth_storage = auth_storage
+        self._override = override
+        self._feedback = feedback
+        self._session = session
+        self._hooks = hooks
+        self._controller = Controller()
+        _capture_missing_path_parameters(operation, self._controller)
+
+    @property
+    def operation(self) -> APIOperation:
+        return self._operation
+
+    @property
+    def controller(self) -> Controller:
+        return self._controller
+
+    def __iter__(self) -> Iterator[Case]:
+        operation = self._operation
+        auth_context = auths.AuthContext(operation=operation, app=operation.app)
+        extra_data_source = self._feedback.extra_data_source
+        error_feedback = self._feedback.error_feedback
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=".*but this is not valid syntax for a Python regular expression.*",
+                category=UserWarning,
+            )
+            hook_context = HookContext(operation=operation)
+            # Per-test hooks are a pytest-plugin feature; the engine has none.
+            dispatchers = case_hook_dispatchers(operation, self._hooks)
+
+            unserializable = self._controller.unserializable_media_types
+            # Matching a media type against every registered serializer is costly and the answer never changes here.
+            serializable: set[str] = set()
+            for case in operation.schema.iter_coverage_cases(
+                operation,
+                generation_modes=self._generation_modes,
+                generation_config=self._generation_config,
+                extra_data_source=extra_data_source,
+                error_feedback=error_feedback,
+                session=self._session,
+            ):
+                if case.media_type not in serializable:
+                    if without_unserializable_payload(case, operation.schema.transport, unserializable) is None:
+                        continue
+                    if case.media_type:
+                        serializable.add(case.media_type)
+                adjust_urlencoded_payload(case)
+                auths.set_on_generated_case(case, auth_context, self._auth_storage)
+                self._override.apply_to(case)
+                case._record_starting_state()
+                processed = _apply_filter_and_map_hooks(case, dispatchers, hook_context)
+                if processed is None:
+                    continue
+                yield processed
+
+
+def build_coverage_generator(
+    config: ProjectConfig,
+    operation: APIOperation,
+    *,
+    override: Override,
+    feedback: FeedbackSources,
+    hooks: HookDispatcher | None = None,
+    auth_storage: AuthStorage | None = None,
+    session: GenerationSession | None = None,
+) -> CoverageGenerator:
+    """Coverage-phase generator for `operation`, with the generation settings `config` gives that phase."""
+    generation = config.generation_for(operation=operation, phase=TestPhase.COVERAGE.value)
+    return CoverageGenerator(
+        operation=operation,
+        generation_modes=generation.modes,
+        generation_config=generation,
+        auth_storage=auth_storage,
+        override=override,
+        feedback=feedback,
+        session=session,
+        hooks=hooks,
+    )
+
+
+class ExamplesGenerator:
+    """Yield Examples-phase cases for one operation, materialized from schema-declared examples."""
+
+    def __init__(
+        self,
+        *,
+        operation: APIOperation,
+        override: Override,
+        feedback: FeedbackSources,
+        fill_missing: bool,
+        hooks: HookDispatcher | None = None,
+        auth_storage: AuthStorage | None = None,
+    ) -> None:
+        self._operation = operation
+        self._as_strategy_kwargs = {"hooks": hooks, "auth_storage": auth_storage, **override.as_strategy_kwargs()}
+        self._hooks = hooks
+        self._feedback = feedback
+        self._fill_missing = fill_missing
+        self._controller = Controller()
+        _capture_missing_path_parameters(operation, self._controller)
+
+    @property
+    def operation(self) -> APIOperation:
+        return self._operation
+
+    @property
+    def controller(self) -> Controller:
+        return self._controller
+
+    def _materialize_strategy_cases(self) -> list[Case]:
+        operation = self._operation
+        try:
+            return [
+                generate_one(strategy)
+                for strategy in operation.get_strategies_from_examples(
+                    fill_missing=self._fill_missing,
+                    feedback=self._feedback.for_examples(),
+                    **self._as_strategy_kwargs,
+                )
+            ]
+        except (
+            InvalidSchema,
+            Unsatisfiable,
+            UnresolvableReference,
+            SerializationNotPossible,
+            ValidationError,
+        ) as exc:
+            self._defer_materialization_error(exc)
+            return []
+
+    def _defer_materialization_error(self, exc: Exception) -> None:
+        translated = _translate_examples_materialization_error(exc, self._operation)
+        # `InvalidSchema` and non-regex `ValidationError` surface in the Coverage phase instead.
+        if translated is not None:
+            self._controller.deferred_errors.append(translated)
+
+    def __iter__(self) -> Iterator[Case]:
+        operation = self._operation
+        cases = self._materialize_strategy_cases()
+
+        if self._fill_missing and not cases:
+            try:
+                add_single_example(
+                    operation.as_strategy(
+                        phase=TestPhase.EXAMPLES, feedback=self._feedback.for_examples(), **self._as_strategy_kwargs
+                    ),
+                    cases,
+                )
+            except (
+                InvalidSchema,
+                Unsatisfiable,
+                UnresolvableReference,
+                SerializationNotPossible,
+                ValidationError,
+            ) as exc:
+                self._defer_materialization_error(exc)
+
+        context = HookContext(operation=operation)
+        # Per-test hooks are a pytest-plugin feature; the engine has none.
+        dispatch_before_add_examples(*case_hook_dispatchers(operation, self._hooks), context=context, examples=cases)
+
+        for case in cases:
+            if case.headers is not None:
+                invalid_headers = dict(find_invalid_headers(case.headers))
+                if invalid_headers:
+                    self._controller.deferred_errors.append(InvalidHeadersExample.from_headers(invalid_headers))
+                    continue
+            adjust_urlencoded_payload(case)
+            yield case
+
+
+def build_examples_generator(
+    config: ProjectConfig,
+    operation: APIOperation,
+    *,
+    override: Override,
+    feedback: FeedbackSources,
+    hooks: HookDispatcher | None = None,
+    auth_storage: AuthStorage | None = None,
+) -> ExamplesGenerator:
+    """Examples-phase generator for `operation`, filling missing examples when `config` enables it."""
+    return ExamplesGenerator(
+        operation=operation,
+        override=override,
+        feedback=feedback,
+        fill_missing=config.phases_for(operation=operation).examples.fill_missing,
+        hooks=hooks,
+        auth_storage=auth_storage,
+    )
+
+
+EXAMPLES_GENERATION_FAILURE = "Failed to generate test cases from examples for this API operation"
+
+
+def _translate_examples_materialization_error(exc: Exception, operation: APIOperation) -> Exception | None:
+    """Wrap a materialization-time exception into the user-facing form, or `None` to absorb."""
+    if isinstance(exc, Unsatisfiable):
+        # Probing every parameter is costly, hence only on the error path.
+        unsatisfiable = operation.schema.find_unsatisfiable_parameter(operation)
+        if unsatisfiable is not None:
+            cause = unsatisfiable.get_error_message(operation.schema.config.output)
+        else:
+            cause = GENERIC_UNSATISFIABLE_MESSAGE
+        return Unsatisfiable(f"{EXAMPLES_GENERATION_FAILURE}\n\n{cause}")
+    if isinstance(exc, SerializationNotPossible):
+        media_types = ", ".join(exc.media_types)
+        return SerializationNotPossible(
+            f"{EXAMPLES_GENERATION_FAILURE} because of"
+            f" unsupported payload media types: {media_types}\n{SERIALIZERS_SUGGESTION_MESSAGE}",
+            media_types=exc.media_types,
+        )
+    if is_regex_validation_error(exc):
+        return InvalidRegexPattern.from_jsonschema_rs_error(exc)
+    if isinstance(exc, UnresolvableReference):
+        return exc
+    return None

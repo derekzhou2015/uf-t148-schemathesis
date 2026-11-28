@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from queue import Queue
+
+import pytest
+from flask import jsonify, request
+
+from schemathesis.cli.commands.run.handlers.crashes import (
+    _Process,
+    _run,
+)
+from schemathesis.config import SanitizationConfig
+from schemathesis.core.failures import Failure
+from schemathesis.engine.recorder import ScenarioRecorder
+from schemathesis.reporting.crashes import MANIFEST_FILENAME
+from test.utils import crash_cache_dir
+
+
+def _failure() -> Failure:
+    return Failure(operation="GET /x", title="Server error", message="boom")
+
+
+def _failing_recorder(case_factory, response_factory, *, label: str = "GET /users") -> ScenarioRecorder:
+    recorder = ScenarioRecorder(label=label)
+    case = case_factory()
+    recorder.record_case(parent_id=None, case=case, transition=None, is_transition_applied=False)
+    response = response_factory.core(status_code=500, content=b'{"error": "boom"}', url="http://127.0.0.1/users")
+    recorder.record_response(case_id=case.id, response=response)
+    recorder.record_check_failure(name="not_a_server_error", case_id=case.id, code_sample="curl x", failure=_failure())
+    return recorder
+
+
+def _passing_recorder(case_factory, *, label: str = "GET /users") -> ScenarioRecorder:
+    recorder = ScenarioRecorder(label=label)
+    case = case_factory()
+    recorder.record_case(parent_id=None, case=case, transition=None, is_transition_applied=False)
+    recorder.record_check_success(name="not_a_server_error", case_id=case.id)
+    return recorder
+
+
+def _drive(queue: Queue, directory: Path) -> None:
+    _run(
+        directory=directory,
+        schema_location="http://x/schema",
+        base_url="http://x",
+        tls_verify=True,
+        sanitization=SanitizationConfig(),
+        queue=queue,
+    )
+
+
+def test_failing_case_ids_returns_every_failing_case():
+    recorder = ScenarioRecorder(label="GET /users")
+    recorder.record_check_success(name="not_a_server_error", case_id="ok")
+    recorder.record_check_failure(name="not_a_server_error", case_id="bad-1", code_sample="", failure=_failure())
+    recorder.record_check_failure(name="not_a_server_error", case_id="bad-2", code_sample="", failure=_failure())
+
+    assert sorted(recorder.failing_case_ids()) == ["bad-1", "bad-2"]
+
+
+def test_passing_scenario_does_not_delete_failing_crash(case_factory, response_factory, tmp_path):
+    # A passing example of an operation must not wipe the crash recorded by a failing example of the same operation.
+    crashes_dir = tmp_path / "crashes"
+    queue: Queue = Queue()
+    queue.put(_Process(recorder=_failing_recorder(case_factory, response_factory, label="GET /users"), success=False))
+    queue.put(_Process(recorder=_passing_recorder(case_factory, label="GET /users"), success=True))
+    queue.put(None)
+
+    _drive(queue, crashes_dir)
+
+    assert len(_crash_files(crashes_dir)) == 1
+
+
+def test_fuzz_crash_records_real_operation_not_phase_label(case_factory, response_factory, tmp_path):
+    crashes_dir = tmp_path / "crashes"
+    queue: Queue = Queue()
+    queue.put(_Process(recorder=_failing_recorder(case_factory, response_factory, label="Fuzz tests"), success=False))
+    queue.put(None)
+
+    _drive(queue, crashes_dir)
+
+    (crash_file,) = _crash_files(crashes_dir)
+    crash = json.loads(crash_file.read_text())
+    assert crash["operation"] == "GET /users"
+
+
+def test_passing_operation_removes_only_stale_crash(case_factory, response_factory, tmp_path):
+    # An operation that passed and never failed this run drops its stale crash from an earlier run.
+    crashes_dir = tmp_path / "crashes"
+    writer_queue: Queue = Queue()
+    writer_queue.put(
+        _Process(recorder=_failing_recorder(case_factory, response_factory, label="GET /users"), success=False)
+    )
+    writer_queue.put(None)
+    _drive(writer_queue, crashes_dir)
+    assert _crash_files(crashes_dir)
+
+    heal_queue: Queue = Queue()
+    heal_queue.put(_Process(recorder=_passing_recorder(case_factory, label="GET /users"), success=True))
+    heal_queue.put(None)
+    _drive(heal_queue, crashes_dir)
+
+    assert not _crash_files(crashes_dir)
+
+
+def _crash_files(directory: Path) -> list[Path]:
+    if not directory.exists():
+        return []
+    return [path for path in directory.rglob("*.json") if path.name != MANIFEST_FILENAME]
+
+
+@pytest.mark.parametrize("same_schema", [True, False], ids=["same-schema", "another-schema"])
+def test_run_moves_crash_files_of_older_versions_into_its_schema_directory(cli, ctx, tmp_path, same_schema):
+    schema_url = ctx.openapi.apps.failure().schema_url
+    cli.run(schema_url, "--max-examples=1", "--phases=fuzzing")
+    crashes = crash_cache_dir(tmp_path)
+    (schema_directory,) = [path for path in crashes.iterdir() if path.is_dir()]
+    # Older versions kept crash files directly in the crashes directory.
+    for path in schema_directory.iterdir():
+        path.rename(crashes / path.name)
+    schema_directory.rmdir()
+    flat = sorted(path.name for path in crashes.glob("*.json"))
+
+    cli.run(
+        schema_url if same_schema else ctx.openapi.apps.success().schema_url, "--max-examples=1", "--phases=fuzzing"
+    )
+
+    assert sorted(path.name for path in crashes.glob("*.json")) == ([] if same_schema else flat)
+
+
+def test_crash_file_written_on_failure(cli, ctx, tmp_path):
+    app, _ = ctx.openapi.make_flask_app(
+        {
+            "/boom": {
+                "get": {
+                    "responses": {
+                        "200": {"description": "OK"},
+                        "500": {"description": "Error"},
+                    }
+                }
+            }
+        }
+    )
+
+    @app.route("/boom")
+    def boom():
+        return jsonify({"error": "crash"}), 500
+
+    cli.run_openapi_app(app, "--max-examples=1", config={"project": [{"title": "Test"}]})
+
+    # Crashes co-locate with the project's cache: a named project writes under <title>/cache/crashes.
+    crash_files = _crash_files(tmp_path / ".schemathesis" / "test" / "cache" / "crashes")
+    assert len(crash_files) == 1, crash_files
+    assert not _crash_files(crash_cache_dir(tmp_path))
+
+    crash = json.loads(crash_files[0].read_text())
+    step = crash["sequence"][0]
+    assert (
+        crash["operation"],
+        step["method"],
+        step["response"]["status_code"],
+        [c["name"] for c in step["checks"]],
+    ) == ("GET /boom", "GET", 500, ["not_a_server_error"])
+
+
+def test_crash_file_written_for_failures_in_errored_scenario(cli, ctx, tmp_path):
+    # Checks that failed before a scenario errored still get crash files, so the replay hints resolve.
+    api = ctx.openapi.apps.missing_path_parameter()
+
+    cli.run(api.schema_url, "--max-examples=5")
+
+    crash_files = _crash_files(crash_cache_dir(tmp_path))
+    checks = {
+        check["name"] for f in crash_files for step in json.loads(f.read_text())["sequence"] for check in step["checks"]
+    }
+    assert checks == {"status_code_conformance"}
+
+
+def test_no_crash_file_when_cache_disabled(cli, ctx, tmp_path, snapshot_cli):
+    # With recording off, no crash file is written and the failure must not hint `st replay`.
+    app, _ = ctx.openapi.make_flask_app({"/boom": {"get": {"responses": {"500": {"description": "Error"}}}}})
+
+    @app.route("/boom")
+    def boom():
+        return jsonify({"error": "crash"}), 500
+
+    assert cli.run_openapi_app(app, "--max-examples=1", config={"cache": {"enabled": False}}) == snapshot_cli
+    assert not _crash_files(crash_cache_dir(tmp_path))
+
+
+def test_no_crash_file_on_success(cli, ctx, tmp_path):
+    app, _ = ctx.openapi.make_flask_app({"/ok": {"get": {"responses": {"200": {"description": "OK"}}}}})
+
+    @app.route("/ok")
+    def ok():
+        return jsonify({})
+
+    cli.run_openapi_app(app, "--max-examples=1")
+
+    assert not _crash_files(crash_cache_dir(tmp_path))
+
+
+LEAK_PARAMETERS = [
+    {"name": "api_key", "in": "query", "required": True, "schema": {"type": "string", "example": "SECRETVALUE"}}
+]
+
+
+def test_crash_file_sanitizes_url_headers_and_typed_values(cli, ctx, tmp_path):
+    app, _ = ctx.openapi.make_flask_app(
+        {"/leak": {"get": {"parameters": LEAK_PARAMETERS, "responses": {"500": {"description": "Error"}}}}}
+    )
+
+    @app.route("/leak")
+    def leak():
+        return jsonify({"error": "boom"}), 500, {"Authorization": "super-secret-token"}
+
+    cli.run_openapi_app(
+        app,
+        "--max-examples=1",
+        "--phases=coverage",
+        "--mode=positive",
+        config={"parameters": {"api_key": "SECRETVALUE"}},
+    )
+
+    crash = json.loads(_crash_files(crash_cache_dir(tmp_path))[0].read_text())
+    step = crash["sequence"][0]
+    assert "super-secret-token" not in json.dumps(crash)
+    assert "SECRETVALUE" not in json.dumps(crash)
+    assert "%5BFiltered%5D" in step["url"] or "[Filtered]" in step["url"], step["url"]
+    assert step["response"]["headers"].get("authorization") == "[Filtered]"
+    assert step["meta"]["raw_containers"] == {"QUERY": {"api_key": "[Filtered]"}}
+
+
+def test_crash_file_respects_disabled_sanitization(cli, ctx, tmp_path):
+    # Crash files follow the output.sanitization rules; disabling sanitization persists raw values.
+    app, _ = ctx.openapi.make_flask_app(
+        {"/leak": {"get": {"parameters": LEAK_PARAMETERS, "responses": {"500": {"description": "Error"}}}}}
+    )
+
+    @app.route("/leak")
+    def leak():
+        return jsonify({"error": "boom"}), 500
+
+    cli.run_openapi_app(
+        app,
+        "--max-examples=1",
+        "--phases=coverage",
+        "--mode=positive",
+        config={"parameters": {"api_key": "SECRETVALUE"}, "output": {"sanitization": {"enabled": False}}},
+    )
+
+    step = json.loads(_crash_files(crash_cache_dir(tmp_path))[0].read_text())["sequence"][0]
+    assert "SECRETVALUE" in step["url"]
+    assert step["meta"]["raw_containers"] == {"QUERY": {"api_key": "SECRETVALUE"}}
+
+
+def test_crash_file_stores_structured_case(cli, ctx, tmp_path):
+    app, _ = ctx.openapi.make_flask_app(
+        {
+            "/items": {
+                "post": {
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {"name": {"type": "string"}},
+                                    "required": ["name"],
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"500": {"description": "Error"}},
+                }
+            }
+        }
+    )
+
+    @app.route("/items", methods=["POST"])
+    def items():
+        if request.is_json and isinstance(request.get_json(silent=True), dict):
+            return jsonify({"error": "boom"}), 500
+        return jsonify({}), 200
+
+    # One check, so the run writes one crash file
+    cli.run_openapi_app(app, "--max-examples=5", "--phases=fuzzing", "--checks=not_a_server_error")
+
+    crash = json.loads(_crash_files(crash_cache_dir(tmp_path))[0].read_text())
+    step = crash["sequence"][0]
+    # The raw wire body can carry secrets, so only the structured case body is persisted.
+    assert "body" not in step
+    # The generated body value varies, so assert its shape; the rest of the structured case is fixed.
+    assert step["case_body"]["encoding"] == "json"
+    assert isinstance(step["case_body"]["value"], dict)
+    structured = {
+        key: step[key]
+        for key in ("method", "path", "path_parameters", "query", "case_headers", "cookies", "media_type")
+    }
+    assert structured == {
+        "method": "POST",
+        "path": "/items",
+        "path_parameters": {},
+        "query": {},
+        "case_headers": {},
+        "cookies": {},
+        "media_type": "application/json",
+    }

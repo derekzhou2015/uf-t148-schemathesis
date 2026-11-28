@@ -1,0 +1,75 @@
+Exit code: 1
+---
+Stdout:
+Schemathesis dev
+━━━━━━━━━━━━━━━━
+
+ ✅  Loaded specification from /tmp/schema.json (in 0.00s)
+
+     Base URL:         http://127.0.0.1/api
+     Specification:    Open API 3.0.2
+     Operations:       1 selected / 1 total
+
+ ✅  API capabilities:
+
+     Supports NULL byte in headers:                            ✓
+     Accepts backslash and control characters in URL paths:    ✓
+
+ ❌  Examples (in 0.00s)
+
+     ❌ 1 failed
+
+=================================== FAILURES ===================================
+__________________________________ POST /test __________________________________
+1. Test Case ID: <PLACEHOLDER>
+
+- ST103 Undocumented status code
+
+    Received: 404
+    Documented:
+
+[404] Not Found:
+
+    `404: Not Found`
+
+Reproduce with:
+
+    curl -X POST -H 'xd: 0' http://127.0.0.1/api/test
+
+    st replay <PLACEHOLDER>
+
+=================================== WARNINGS ===================================
+
+Unresolvable references: 1 operation skipped parts of the schema
+
+  - POST /test
+    `header` parameter `xa` - unresolvable reference `t`
+
+💡 Resolve these references so the skipped parts get tested
+
+=================================== SUMMARY ====================================
+
+API Operations:
+  Selected: 1/1
+  Tested: 1
+
+Test Phases:
+  ❌ Examples
+  ⏭  Coverage (disabled)
+  ⏭  Fuzzing (disabled)
+  ⏭  Stateful (disabled)
+
+Failures:
+  ❌ ST103 Undocumented status code: 1
+
+For more information, run `st explain ST103`.
+
+Warnings:
+  ⚠️ Unresolvable references: 1 operation had parts of the schema skipped
+
+Test cases:
+  N generated, N found N unique failures
+
+Seed: 42
+
+======================== 1 failure, 1 warning in 1.00s =========================

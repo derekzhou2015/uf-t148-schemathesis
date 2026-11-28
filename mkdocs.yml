@@ -1,0 +1,140 @@
+site_name: Schemathesis
+site_description: Property-based API testing for OpenAPI, GraphQL, and gRPC
+repo_url: https://github.com/schemathesis/schemathesis
+
+nav:
+  - Introduction: index.md
+  - Quick Start Guide: quick-start.md
+  - Tutorials:
+      - Command-Line Interface: tutorials/cli.md
+      - Pytest: tutorials/pytest.md
+
+  - Configuration: configuration.md
+
+  - How-To Guides:
+      - guides/index.md
+      - Triaging Failures: guides/triage.md
+      - Replaying Failures: guides/crash-reproduction.md
+      - guides/auth.md
+      - Object-Level Authorization: guides/object-level-authorization.md
+      - guides/schema-conformance.md
+      - guides/cicd.md
+      - Baseline: guides/baseline.md
+      - HTML Report: guides/html-report.md
+      - Allure Integration: guides/allure.md
+      - Docker: guides/docker.md
+      - guides/coverage.md
+      - guides/python-apps.md
+      - guides/custom-media-types.md
+      - guides/custom-serializers.md
+      - guides/custom-response-deserializers.md
+      - Server-Sent Events: guides/server-sent-events.md
+      - gRPC Services: guides/grpc.md
+      - guides/graphql-custom-scalars.md
+      - guides/extending.md
+      - guides/extending-cli.md
+      - Optimizing for Maximum Bug Detection: guides/config-optimization.md
+      - Benchmarking Schemathesis: guides/benchmarking.md
+      - Continuous Fuzzing: guides/continuous-fuzzing.md
+      - guides/stateful-testing.md
+      - Hypothesis Strategies: guides/hypothesis-strategies.md
+      - guides/targeted.md
+      - Fuzz Dictionaries: guides/fuzz-dictionary.md
+
+  - Core Concepts:
+      - explanations/data-generation.md
+      - Adaptive Testing: explanations/adaptive-testing.md
+      - explanations/examples.md
+      - explanations/stateful.md
+      - Pytest Integration: explanations/pytest.md
+
+  - Reference:
+      - reference/python.md
+      - CLI Options: reference/cli.md
+      - reference/configuration.md
+      - Hooks: reference/hooks.md
+      - Checks: reference/checks.md
+      - Failure Codes: reference/failures.md
+      - reference/warnings.md
+
+  - Trophy Case: reference/trophy-case.md
+  - External Resources: resources.md
+  - FAQ: faq.md
+  - Migration from v3: migration.md
+
+# Shared fragments pulled into pages with `--8<--`; not pages of their own
+exclude_docs: |
+  _*.md
+
+theme:
+  name: material
+  # The "modern" variant renders dark header text on the custom green primary color
+  variant: classic
+  icon:
+    repo: fontawesome/brands/github
+  palette:
+    # Palette toggle for automatic mode
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    # Light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    # Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.footer
+    - content.code.copy
+    - content.tabs.link
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/schemathesis/schemathesis
+      name: GitHub
+    - icon: fontawesome/brands/discord
+      link: https://discord.gg/R9ASRAmHnA
+      name: Discord
+
+markdown_extensions:
+  - pymdownx.highlight:
+  - pymdownx.inlinehilite
+  - pymdownx.snippets:
+      check_paths: true
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.blocks.caption
+  - admonition
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - attr_list
+  - md_in_html
+
+extra_css:
+  - stylesheets/extra.css
+
+plugins:
+- mkdocstrings:
+    handlers:
+      python:
+        paths: [src]
+        options:
+          show_source: false
+- search
+
+copyright: Copyright &copy; 2020-2026 Dmitry Dygalo & Schemathesis.io

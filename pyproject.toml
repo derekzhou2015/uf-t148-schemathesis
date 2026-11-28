@@ -1,0 +1,244 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "schemathesis"
+version = "4.34.4"
+description = "Adaptive API testing for OpenAPI, GraphQL, and gRPC"
+keywords = ["pytest", "hypothesis", "openapi", "graphql", "grpc", "testing", "fuzzing", "adaptive"]
+authors = [{ name = "Dmitry Dygalo", email = "dmitry@dygalo.dev" }]
+maintainers = [{ name = "Dmitry Dygalo", email = "dmitry@dygalo.dev" }]
+requires-python = ">=3.11"
+license = "MIT"
+readme = "README.md"
+include = ["src/schemathesis/py.typed"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console",
+  "Framework :: Pytest",
+  "Framework :: Hypothesis",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Programming Language :: Python :: Implementation :: PyPy",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = [
+  "anyio>=4.5,<5",
+  "click>=8.0,<9",
+  "harfile>=0.6.0,<1.0",
+  "hypothesis>=6.130.12,<7",
+  "hypothesis_graphql>=0.13.6,<1",
+  "jsonschema_rs>=0.63.0,<0.64.0",
+  "pyrate-limiter>=4.0,<5.0",
+  "pytest>=8.4,<10",
+  "PyYAML>=5.1,<7.0",
+  "requests>=2.22,<3",
+  "rich>=13.9.4",
+  "typing-extensions>=4.12.2",
+  "werkzeug>=0.16.0,<4",
+]
+[project.optional-dependencies]
+tests = [
+  # coverage 7.13.3+ can drop modules other threads are importing: coveragepy#2247
+  "coverage>=6,<7.13.3",
+  "Django>=5.2,<6",
+  "fastapi>=0.86.0",
+  "Flask>=2.1.1,<4.0",
+  "httpx>=0.22.0,<1.0",
+  "httpx2>=2.12.0,<3.0",
+  "pydantic>=1.10.2",
+  "pytest-asyncio>=1.0,<2.0",
+  "pytest-rerunfailures>=15.0,<17.0",
+  "pytest-timeout>=2.3,<3.0",
+  "pytest-trio>=0.8,<1.0",
+  "pytest-xdist>=3,<4.0",
+  "strawberry-graphql[fastapi]>=0.109.0",
+  "syrupy>=5.4,<5.5",
+  "tomli-w>=1.2.0",
+  "allure-python-commons>=2.13.0",
+  "allure-pytest>=2.13.0",
+  "trustme>=0.9.0,<2.0",
+  "uvicorn>=0.20,<1.0",
+  "webfuzzing-commons==0.13.0",
+  "protobuf>=6.31.0",
+]
+allure = ["allure-python-commons>=2.13.0"]
+grpc = [
+  "googleapis-common-protos>=1.70.0",
+  "grpcio>=1.72.1",
+  "grpcio-reflection>=1.72.1",
+  "protobuf>=6.31.0",
+]
+# coverage 7.13.3+ can drop modules other threads are importing: coveragepy#2247
+cov = ["coverage-enable-subprocess", "coverage[toml]>=5.3,<7.13.3"]
+bench = ["pytest-asyncio>=1.0,<2.0", "pytest-codspeed==5.0.4", "pytest-timeout>=2.3,<3.0"]
+docs = ["zensical>=0.0.73,<0.2", "mkdocstrings[python]", "pymdown-extensions<13.2"]
+profiling = ["pyinstrument>=5.1"]
+scripts = ["tracecov>=0.26", "seaborn>=0.13"]
+dev = ["schemathesis[tests,cov,bench,docs,scripts,grpc]"]
+
+[project.urls]
+Documentation = "https://schemathesis.readthedocs.io/en/stable/"
+Changelog = "https://github.com/schemathesis/schemathesis/blob/master/CHANGELOG.md"
+"Bug Tracker" = "https://github.com/schemathesis/schemathesis"
+Funding = "https://github.com/sponsors/Stranger6667"
+"Source Code" = "https://github.com/schemathesis/schemathesis"
+
+[project.scripts]
+schemathesis = "schemathesis.cli:schemathesis"
+st = "schemathesis.cli:schemathesis"
+
+[project.entry-points.pytest11]
+schemathesis = "schemathesis.pytest.plugin"
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+  "/corpus",
+  "/test-corpus",
+  "/scripts",
+  "/tools",
+  "/img",
+  "/benches",
+]
+
+[tool.pytest.ini_options]
+# The repo tooling tests run on their own, through an explicit `pytest test/tooling`.
+addopts = ["-ra", "--strict-markers", "--strict-config", "--ignore=test/tooling"]
+# Fail a test running over 5 minutes and dump every thread's stack, so a stalled CI job names the culprit.
+timeout = 300
+asyncio_default_fixture_loop_scope = "function"
+xfail_strict = true
+# Duplicate parametrize ids hide repeated or mislabelled cases. pytest 9+ only; the pytest 8 tox env drops `--strict-config`.
+strict_parametrization_ids = true
+# Show the full diff for failed comparisons of large dicts and lists, not only "Use -v to get more diff".
+verbosity_assertions = 1
+truncation_limit_lines = 0
+truncation_limit_chars = 0
+testpaths = "test"
+# Benches and the corpus tests import the repository's `tools` package.
+pythonpath = ["."]
+norecursedirs = ".hypothesis .idea .git src docs .pytest_cache .mypy_cache .tox"
+filterwarnings = [
+    "error::pytest.PytestUnraisableExceptionWarning",
+    # anyio streams not closed during async test teardown (flaky on Python 3.13+)
+    "ignore:Unclosed <MemoryObject.*:ResourceWarning",
+    "ignore:.*Unclosed <MemoryObject.*:pytest.PytestUnraisableExceptionWarning",
+    # urllib3/http.client response finalizer raises ValueError on free-threaded Python GC
+    "ignore:Exception ignored while finalizing file <urllib3.response.HTTPResponse.*:pytest.PytestUnraisableExceptionWarning",
+    "ignore:Exception ignored while finalizing file <http.client.HTTPResponse.*:pytest.PytestUnraisableExceptionWarning",
+    # asyncio event loop / anyio stream deallocators raise on free-threaded Python GC
+    "ignore:Exception ignored while calling deallocator <function BaseEventLoop.__del__.*:pytest.PytestUnraisableExceptionWarning",
+    "ignore:Exception ignored while calling deallocator <function MemoryObject.*.__del__.*:pytest.PytestUnraisableExceptionWarning",
+    "ignore:Exception ignored in.*<function MemoryObject.*.__del__.*:pytest.PytestUnraisableExceptionWarning",
+    # unclosed socket from test server teardown (flaky on Python 3.12+)
+    "ignore:Exception ignored in.*<socket.socket.*:pytest.PytestUnraisableExceptionWarning",
+    "ignore:Exception ignored while finalizing socket <socket.socket.*:pytest.PytestUnraisableExceptionWarning",
+    "ignore:unclosed <socket.socket.*:ResourceWarning",
+]
+
+[tool.coverage.run]
+parallel = true
+branch = true
+source_pkgs = ["schemathesis"]
+
+[tool.coverage.paths]
+source = [
+  "src",
+  ".tox/*/site-packages",
+  ".tox/*/Lib/site-packages",
+  ".tox/*/lib/*/site-packages",
+  "*/.tox/*/site-packages",
+  "*/.tox/*/Lib/site-packages",
+  "*/.tox/*/lib/*/site-packages",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+precision = 2
+exclude_lines = [
+  "pragma: no cover",
+  "raise NotImplementedError",
+  "if TYPE_CHECKING:",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+  "E",      # pycodestyle errors
+  "W",      # pycodestyle warnings
+  "F",      # pyflakes
+  "C",      # flake8-comprehensions
+  "B",      # flake8-bugbear
+  "D",      # pydocstyle
+  "T201",   # flake8-print
+  "I",      # isort
+  "FURB",   # refurb
+  "PGH003", # blanket-type-ignore
+  "TID251", # banned-api
+  "UP",     # pyupgrade
+  "SIM"     # flake8-simplify
+]
+ignore = [
+  "E501",   # Line too long
+  "B008",   # Do not perform function calls in argument defaults
+  "C901",   # Too complex
+  "D100",   # Missing docstring in public module
+  "D101",   # Missing docstring in public class
+  "D102",   # Missing docstring in public method
+  "D103",   # Missing docstring in public function
+  "D104",   # Missing docstring in public package
+  "D105",   # Missing docstring in magic method
+  "D107",   # Missing docstring in `__init__`
+  "D203",   # One blank line before class
+  "D213",   # Multiline summary second line
+  "D401",   # Imperative mood
+  "COM812", # twice "," in dict/tuple/list
+  "SIM910", # delete default arguments in .get() in some cases
+  "SIM108", # ternary expressions are not always readable
+  "SIM105"  # contextlib.suppress is less performant in many cases
+]
+
+[tool.ruff.lint.per-file-ignores]
+"test/apps/__main__.py" = ["T201"]  # CLI entrypoint
+"scripts/coverage/audit.py" = ["T201", "E402"]  # CLI entrypoint; E402: sys.path setup precedes tools.* imports
+"scripts/coverage/triage.py" = ["T201"]  # CLI entrypoint
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"copy.deepcopy".msg = "Use `schemathesis.core.transforms.deepclone`, which is much faster on the JSON-shaped data this project copies."
+"unittest.mock.MagicMock".msg = "Tests build real schemas, apps and responses via the `ctx`, `case_factory` and `response_factory` fixtures."
+"unittest.mock.Mock".msg = "Tests build real schemas, apps and responses via the `ctx`, `case_factory` and `response_factory` fixtures."
+
+[tool.ruff.lint.isort]
+known-first-party = ["schemathesis", "tools"]
+known-third-party = [
+  "_pytest",
+  "click",
+  "fastapi",
+  "flask",
+  "graphql",
+  "hypothesis",
+  "hypothesis_graphql",
+  "packaging",
+  "pydantic",
+  "pytest",
+  "requests",
+  "urllib3",
+  "werkzeug",
+  "yaml",
+]
+
+[tool.ruff.format]
+skip-magic-trailing-comma = false

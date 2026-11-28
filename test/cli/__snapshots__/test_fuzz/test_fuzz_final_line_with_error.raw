@@ -1,0 +1,48 @@
+Exit code: 1
+---
+Stdout:
+Schemathesis dev
+━━━━━━━━━━━━━━━━
+
+ ✅  Loaded specification from http://127.0.0.1/openapi.json (in 0.00s)
+
+ ✅  API capabilities:
+
+     Supports NULL byte in headers:                            ✓
+     Accepts backslash and control characters in URL paths:    ✓
+
+ 🚫  Fuzzing (in 0.00s)
+
+     🚫 N errors
+
+==================================== ERRORS ====================================
+________________________________ GET /api/slow _________________________________
+Network Error
+
+Read timed out after 0.25 seconds
+
+Reproduce with:
+
+    <PLACEHOLDER>
+
+Need more help?
+    Join our Discord server: https://discord.gg/R9ASRAmHnA
+
+=================================== SUMMARY ====================================
+
+API Operations:
+  Selected: 1/1
+  Tested: N
+  Errored: 1
+
+Stop reason: Completed
+
+Errors:
+  🚫 Network Error: 1
+
+Test cases:
+  N generated
+
+Seed: 42
+
+=============================== 1 error in 1.00s ===============================

@@ -1,0 +1,2 @@
+Error in [dictionaries.x] section:
+  Must define one of `values` (inline entries), `from-file` (path to a libFuzzer/AFL-format file) or `from-operation` (an operation whose response fills the dictionary).

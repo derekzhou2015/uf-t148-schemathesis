@@ -1,0 +1,66 @@
+Exit code: 0
+---
+Stdout:
+Schemathesis dev
+━━━━━━━━━━━━━━━━
+
+ ✅  Loaded specification from http://127.0.0.1/openapi.json (in 0.00s)
+
+     Base URL:         http://127.0.0.1/
+     Specification:    Open API 3.0.2
+     Operations:       1 selected / 1 total
+
+ ✅  API capabilities:
+
+     Supports NULL byte in headers:                            ✓
+     Accepts backslash and control characters in URL paths:    ✓
+
+ ⏭   Examples (in 0.00s)
+
+     ⏭  1 skipped
+
+ ✅  Coverage (in 0.00s)
+
+     ✅ 1 passed
+
+ ✅  Fuzzing (in 0.00s)
+
+     ✅ 1 passed
+
+=================================== WARNINGS ===================================
+
+Missing test data: 1 operation repeatedly returned 404 Not Found, preventing tests from reaching your API's core logic
+
+  - GET /things
+
+💡 Check `--url`, and whether the schema describes everything these operations need
+
+Unresolvable references: 1 operation skipped parts of the schema
+
+  - GET /things
+    response `404` - unresolvable reference `#/components/schemas/ExceptionResponse`
+
+💡 Resolve these references so the skipped parts get tested
+
+=================================== SUMMARY ====================================
+
+API Operations:
+  Selected: 1/1
+  Tested: 1
+
+Test Phases:
+  ⏭  Examples
+  ✅ Coverage
+  ✅ Fuzzing
+  ⏭  Stateful (not applicable)
+
+Warnings:
+  ⚠️ Missing test data: 1 operation repeatedly returned 404 responses
+  ⚠️ Unresolvable references: 1 operation had parts of the schema skipped
+
+Test cases:
+  N generated, N passed
+
+Seed: 42
+
+============================= 2 warnings in 1.00s ==============================

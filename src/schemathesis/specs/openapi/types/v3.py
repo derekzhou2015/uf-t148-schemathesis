@@ -1,0 +1,126 @@
+"""OpenAPI 3.0 and 3.1 type definitions."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, Literal, NotRequired, TypeAlias
+
+from typing_extensions import TypedDict
+
+from schemathesis.specs.openapi.types.common import OperationSecurity, Reference, SchemaOrRef
+
+
+class Example(TypedDict):
+    value: NotRequired[Any]
+    externalValue: NotRequired[str]
+
+
+class MediaType(TypedDict):
+    schema: SchemaOrRef
+    example: NotRequired[Any]
+
+
+class Link(TypedDict):
+    operationId: NotRequired[str]
+    operationRef: NotRequired[str]
+    parameters: NotRequired[dict[str, Any]]
+    requestBody: NotRequired[Any]
+    server: NotRequired[Any]
+
+
+class Header(TypedDict):
+    required: NotRequired[bool]
+
+
+class Response(TypedDict):
+    headers: NotRequired[dict[str, HeaderOrRef]]
+    content: NotRequired[dict[str, MediaType]]
+    links: NotRequired[dict[str, LinkOrRef]]
+
+
+class RequestBody(TypedDict):
+    content: dict[str, MediaType]
+    required: NotRequired[bool]
+
+
+_ResponsesBase = Mapping[str, Response | Reference]
+
+
+class Responses(_ResponsesBase):
+    pass
+
+
+_HeadersBase = Mapping[str, Header | Reference]
+
+
+class Headers(_HeadersBase):
+    pass
+
+
+ExampleOrRef: TypeAlias = Example | Reference
+"""Example definition or reference."""
+
+HeaderOrRef: TypeAlias = Header | Reference
+"""Header definition or reference."""
+
+LinkOrRef: TypeAlias = Link | Reference
+"""Link definition or reference."""
+
+ResponseOrRef: TypeAlias = Response | Reference
+"""Response definition or reference."""
+
+RequestBodyOrRef: TypeAlias = RequestBody | Reference
+"""Request body definition or reference."""
+
+
+class ParameterWithSchema(TypedDict):
+    name: str
+    description: NotRequired[str]
+    required: NotRequired[bool]
+    deprecated: NotRequired[bool]
+    allowEmptyValue: NotRequired[bool]
+    schema: SchemaOrRef
+    style: NotRequired[str]
+    explode: NotRequired[bool]
+    allowReserved: NotRequired[bool]
+    example: NotRequired[Any]
+    examples: NotRequired[dict[str, ExampleOrRef]]
+
+
+_ParameterIn = TypedDict("_ParameterIn", {"in": Literal["path", "query", "querystring", "header", "cookie"]})
+
+
+class ParameterWithSchemaAndIn(ParameterWithSchema, _ParameterIn):
+    pass
+
+
+class ParameterWithContent(TypedDict):
+    name: str
+    description: NotRequired[str]
+    required: NotRequired[bool]
+    deprecated: NotRequired[bool]
+    content: dict[str, MediaType]
+
+
+class ParameterWithContentAndIn(ParameterWithContent, _ParameterIn):
+    pass
+
+
+Parameter: TypeAlias = ParameterWithSchemaAndIn | ParameterWithContentAndIn | Reference
+"""OpenAPI 3.x parameter (with schema, with content, or reference)."""
+
+
+class Operation(TypedDict):
+    # Required in 3.0, optional in 3.1+; use sites guard where 3.0 strictness applies.
+    responses: NotRequired[Responses]
+    requestBody: NotRequired[RequestBodyOrRef]
+    parameters: NotRequired[list[Parameter]]
+    operationId: NotRequired[str]
+    tags: NotRequired[list[str]]
+    security: NotRequired[OperationSecurity]
+    deprecated: NotRequired[bool]
+    summary: NotRequired[str]
+    description: NotRequired[str]
+    externalDocs: NotRequired[dict[str, Any]]
+    servers: NotRequired[list[dict[str, Any]]]
+    callbacks: NotRequired[dict[str, Any]]

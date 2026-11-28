@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, TypeAlias
+
+from schemathesis.config import ApiKeyAuthConfig, DynamicTokenAuthConfig, HttpBasicAuthConfig, HttpBearerAuthConfig
+from schemathesis.config._error import ConfigError
+from schemathesis.core.errors import InvalidSchema, SchemathesisError
+from schemathesis.core.jsonschema.resolver import Resolver
+from schemathesis.core.parameters import ParameterLocation
+from schemathesis.generation.meta import negated_parameters
+from schemathesis.specs.openapi.adapter.references import maybe_resolve_with_resolver
+from schemathesis.specs.openapi.adapter.validators import ensure_object
+from schemathesis.specs.openapi.auths import (
+    ApiKeyAuthProvider,
+    DynamicTokenAuthProvider,
+    HttpBasicAuthProvider,
+    HttpBearerAuthProvider,
+)
+
+if TYPE_CHECKING:
+    from schemathesis.auths import AuthContext, AuthProvider
+    from schemathesis.generation.case import Case
+    from schemathesis.schemas import APIOperation
+    from schemathesis.specs.openapi.adapter.protocol import SecurityAdapter
+
+ORIGINAL_SECURITY_TYPE_KEY = "x-original-security-type"
+
+# OpenAPI `security` array: each entry maps scheme name to required scopes.
+SecurityRequirements: TypeAlias = list[Mapping[str, list[str]]]
+
+# Credential `in` value -> location; anything else is not a place a credential can go.
+_IN_TO_CREDENTIAL_LOCATION = {
+    "header": ParameterLocation.HEADER,
+    "query": ParameterLocation.QUERY,
+    "cookie": ParameterLocation.COOKIE,
+}
+
+
+@dataclass(slots=True, frozen=True)
+class SecurityParameter:
+    """A credential that an operation's security scheme sends, e.g. an API key header."""
+
+    name: str
+    location: ParameterLocation
+    # Scheme `type` from the schema: `apiKey`, `http`, Swagger 2.0 `basic`, `oauth2` or `openIdConnect`.
+    scheme_type: str
+    # Parameter definition shaped like a declared one, for generating and serializing the credential.
+    definition: dict[str, Any]
+
+
+def _matches_security_parameter(
+    definition: Mapping[str, Any],
+    param_name: str,
+    param_location: ParameterLocation,
+) -> bool:
+    """Whether the scheme `definition` sets this parameter."""
+    ty = definition.get("type")
+
+    # Swagger 2.0 spells HTTP Basic as its own `basic` type.
+    if ty in ("http", "basic"):
+        return param_name == "Authorization" and param_location == ParameterLocation.HEADER
+
+    if ty == "apiKey":
+        loc = definition.get("in")
+        return (
+            isinstance(loc, str)
+            and param_name == definition.get("name")
+            and param_location == _IN_TO_CREDENTIAL_LOCATION.get(loc)
+        )
+
+    return False
+
+
+class OpenApiSecurity:
+    raw_schema: Mapping[str, Any]
+    adapter: SecurityAdapter
+    resolver: Resolver
+    _auth_provider_cache: dict[str, AuthProvider]
+    _resolved_definitions: Mapping[str, Mapping[str, Any]] | None
+
+    __slots__ = ("raw_schema", "adapter", "resolver", "_auth_provider_cache", "_resolved_definitions")
+
+    def __init__(self, raw_schema: Mapping[str, Any], adapter: SecurityAdapter, resolver: Resolver) -> None:
+        self.raw_schema = raw_schema
+        self.adapter = adapter
+        self.resolver = resolver
+        self._auth_provider_cache = {}
+        self._resolved_definitions = None
+
+    @property
+    def security_definitions(self) -> Mapping[str, Mapping[str, Any]]:
+        if self._resolved_definitions is None:
+            self._resolved_definitions = self.adapter.extract_security_definitions(self.raw_schema, self.resolver)
+        return self._resolved_definitions
+
+    def api_key_names(self) -> list[str]:
+        """Header, query parameter and cookie names that the schema's API keys are sent under."""
+        try:
+            definitions = self.security_definitions
+        except SchemathesisError:
+            # Operations that use broken security schemes report them when they load
+            return []
+        return [
+            definition["name"]
+            for definition in definitions.values()
+            # Swagger 2.0 definitions are not validated
+            if isinstance(definition, Mapping)
+            and definition.get("type") == "apiKey"
+            and isinstance(definition.get("name"), str)
+        ]
+
+    def auth_provider_for(
+        self,
+        scheme: str,
+        config: ApiKeyAuthConfig | HttpBasicAuthConfig | HttpBearerAuthConfig | DynamicTokenAuthConfig,
+    ) -> AuthProvider:
+        """Auth provider for `scheme`, built once and cached."""
+        if scheme not in self._auth_provider_cache:
+            definition = self.security_definitions[scheme]
+            self._auth_provider_cache[scheme] = build_auth_provider(config, definition)
+        return self._auth_provider_cache[scheme]
+
+    def is_security_param_negated(self, case: Case) -> bool:
+        """Whether the case negates one of the schema's security parameters."""
+        return any(
+            _matches_security_parameter(definition, name, location)
+            for name, location in negated_parameters(case.meta)
+            for definition in self.security_definitions.values()
+        )
+
+    def apply_auth(
+        self,
+        case: Case,
+        context: AuthContext,
+        configured_schemes: Mapping[
+            str, ApiKeyAuthConfig | HttpBasicAuthConfig | HttpBearerAuthConfig | DynamicTokenAuthConfig
+        ],
+    ) -> bool:
+        """Apply the first security requirement whose schemes are all configured; return whether one applied."""
+        # Credentials would undo a security parameter that negative testing removed
+        if self.is_security_param_negated(case):
+            return False
+
+        # Requirements are OR-ed (first match wins); schemes within one requirement are AND-ed
+        security_requirements = effective_security_requirements(case.operation, self.raw_schema)
+
+        if not security_requirements:
+            return False
+
+        security_definitions = self.security_definitions
+
+        for requirement in security_requirements:
+            if not isinstance(requirement, dict):
+                continue
+            providers_to_apply = []
+            can_satisfy = True
+
+            for scheme_name in requirement:
+                if scheme_name not in configured_schemes or scheme_name not in security_definitions:
+                    can_satisfy = False
+                    break
+
+                config = configured_schemes[scheme_name]
+                provider = self.auth_provider_for(scheme_name, config)
+                providers_to_apply.append(provider)
+
+            if can_satisfy and providers_to_apply:
+                for provider in providers_to_apply:
+                    data = provider.get(case, context)
+                    assert data is not None
+                    provider.set(case, data, context)
+                case._has_explicit_auth = True
+                return True
+
+        return False
+
+
+@dataclass(slots=True)
+class OpenApiSecurityParameters:
+    _parameters: list[SecurityParameter]
+
+    @classmethod
+    def from_definition(
+        cls,
+        schema: Mapping[str, Any],
+        operation: Mapping[str, Any],
+        resolver: Resolver,
+        adapter: SecurityAdapter,
+    ) -> OpenApiSecurityParameters:
+        return cls(list(adapter.extract_security_parameters(schema, operation, resolver)))
+
+    def iter_parameters(self) -> Iterator[SecurityParameter]:
+        return iter(self._parameters)
+
+
+def extract_security_parameters_v2(
+    schema: Mapping[str, Any], operation: Mapping[str, Any], resolver: Resolver
+) -> Iterator[SecurityParameter]:
+    defined = extract_security_definitions_v2(schema, resolver)
+    unconditional = get_unconditional_security_schemes(schema, operation)
+
+    for key in get_security_requirements(schema, operation):
+        if key not in defined:
+            continue
+        definition = defined[key]
+        ty = definition["type"]
+        required = key in unconditional
+
+        if ty == "apiKey":
+            param = make_api_key_schema(definition, required=required, type="string")
+        elif ty == "basic":
+            parameter_schema = make_auth_header_schema(definition)
+            param = make_auth_header(required=required, **parameter_schema)
+        else:
+            continue
+
+        yield _security_parameter(param, ty)
+
+
+def extract_security_parameters_v3(
+    schema: Mapping[str, Any],
+    operation: Mapping[str, Any],
+    resolver: Resolver,
+) -> Iterator[SecurityParameter]:
+    defined = extract_security_definitions_v3(schema, resolver)
+    unconditional = get_unconditional_security_schemes(schema, operation)
+
+    for key in get_security_requirements(schema, operation):
+        if key not in defined:
+            continue
+        definition = defined[key]
+        ty = definition["type"]
+        required = key in unconditional
+
+        if ty == "apiKey":
+            param = make_api_key_schema(definition, required=required, schema={"type": "string"})
+        elif ty == "http":
+            parameter_schema = make_auth_header_schema(definition)
+            param = make_auth_header(required=required, schema=parameter_schema)
+        else:
+            continue
+
+        yield _security_parameter(param, ty)
+
+
+def iter_bearer_token_parameters(operation: APIOperation) -> Iterator[SecurityParameter]:
+    """`Authorization` headers carrying the access tokens of the operation's OAuth 2 and OpenID Connect schemes."""
+    raw_schema = operation.schema.raw_schema
+    defined = operation.schema.security.security_definitions
+    unconditional = get_unconditional_security_schemes(raw_schema, operation.definition.raw)
+    for key in get_security_requirements(raw_schema, operation.definition.raw):
+        ty = defined.get(key, {}).get("type")
+        if ty in ("oauth2", "openIdConnect"):
+            param = make_auth_header(
+                required=key in unconditional, schema=make_auth_header_schema({"scheme": "bearer"})
+            )
+            yield _security_parameter(param, ty)
+
+
+def _security_parameter(definition: dict[str, Any], scheme_type: str) -> SecurityParameter:
+    definition[ORIGINAL_SECURITY_TYPE_KEY] = scheme_type
+    return SecurityParameter(
+        name=definition["name"],
+        location=_IN_TO_CREDENTIAL_LOCATION.get(definition["in"], ParameterLocation.UNKNOWN),
+        scheme_type=scheme_type,
+        definition=definition,
+    )
+
+
+def make_auth_header_schema(definition: dict[str, Any]) -> dict[str, str]:
+    schema = definition.get("scheme", "basic").lower()
+    return {"type": "string", "format": f"_{schema}_auth"}
+
+
+def make_auth_header(*, required: bool, **kwargs: Any) -> dict[str, Any]:
+    return {"name": "Authorization", "in": "header", "required": required, **kwargs}
+
+
+def make_api_key_schema(definition: dict[str, Any], *, required: bool, **kwargs: Any) -> dict[str, Any]:
+    return {"name": definition["name"], "required": required, "in": definition["in"], **kwargs}
+
+
+def _iter_security_requirements(
+    schema: Mapping[str, Any], operation: Mapping[str, Any]
+) -> Iterator[Mapping[str, list[str]]]:
+    for requirement in operation.get("security", schema.get("security", [])):
+        if isinstance(requirement, dict):
+            yield requirement
+
+
+def get_security_requirements(schema: Mapping[str, Any], operation: Mapping[str, Any]) -> list[str]:
+    return [key for requirement in _iter_security_requirements(schema, operation) for key in requirement]
+
+
+def get_unconditional_security_schemes(schema: Mapping[str, Any], operation: Mapping[str, Any]) -> set[str]:
+    """Schemes every alternative demands. Alternatives are OR-ed, so the rest are individually optional."""
+    requirements = [set(requirement) for requirement in _iter_security_requirements(schema, operation)]
+    if not requirements:
+        return set()
+    return set.intersection(*requirements)
+
+
+def has_optional_auth(schema: Mapping[str, Any], operation: Mapping[str, Any]) -> bool:
+    requirements = operation.get("security", schema.get("security", []))
+    if not isinstance(requirements, list):
+        raise InvalidSchema("`security` must be a list of security requirement objects")
+    return {} in requirements
+
+
+def effective_security_requirements(operation: APIOperation, raw_schema: Mapping[str, Any]) -> SecurityRequirements:
+    """The operation's security requirements; an auth-inference overlay replaces the declared ones."""
+    overlay = operation.schema._inferred_security.get(operation.label)
+    if overlay is not None:
+        return list(overlay)
+    return operation.definition.raw.get("security", raw_schema.get("security", []))
+
+
+def get_effective_security_scheme_names(operation: APIOperation, raw_schema: Mapping[str, Any]) -> list[str]:
+    return [
+        key
+        for requirement in effective_security_requirements(operation, raw_schema)
+        if isinstance(requirement, dict)
+        for key in requirement
+    ]
+
+
+def declares_security(operation: APIOperation) -> bool:
+    """Whether the operation requires credentials: its own, schema-level or inferred security."""
+    return bool(get_effective_security_scheme_names(operation, operation.schema.raw_schema))
+
+
+def has_effective_optional_auth(operation: APIOperation, raw_schema: Mapping[str, Any]) -> bool:
+    return {} in effective_security_requirements(operation, raw_schema)
+
+
+def extract_security_definitions_v2(schema: Mapping[str, Any], resolver: Resolver) -> Mapping[str, Any]:
+    definitions = schema.get("securityDefinitions", {})
+    # Swagger 2.0 schemas are not validated; a `securityDefinitions` that is not an object defines nothing
+    return definitions if isinstance(definitions, Mapping) else {}
+
+
+def extract_security_definitions_v3(schema: Mapping[str, Any], resolver: Resolver) -> Mapping[str, Any]:
+    components = schema.get("components", {})
+    ensure_object(components, "`components`")
+    security_schemes = components.get("securitySchemes", {})
+    ensure_object(security_schemes, "`components.securitySchemes`")
+    resolver, security_schemes = maybe_resolve_with_resolver(security_schemes, resolver)
+    return {key: maybe_resolve_with_resolver(value, resolver)[1] for key, value in security_schemes.items()}
+
+
+def build_auth_provider(
+    config: ApiKeyAuthConfig | HttpBasicAuthConfig | HttpBearerAuthConfig | DynamicTokenAuthConfig,
+    scheme: Mapping[str, Any],
+) -> AuthProvider:
+    if isinstance(config, ApiKeyAuthConfig):
+        return ApiKeyAuthProvider(value=config.api_key, name=scheme["name"], location=scheme["in"])
+
+    elif isinstance(config, HttpBasicAuthConfig):
+        return HttpBasicAuthProvider(username=config.username, password=config.password)
+
+    elif isinstance(config, HttpBearerAuthConfig):
+        return HttpBearerAuthProvider(bearer=config.bearer)
+
+    elif isinstance(config, DynamicTokenAuthConfig):
+        scheme_type = scheme.get("type")
+        applier: HttpBearerAuthProvider | ApiKeyAuthProvider
+        if scheme_type == "http":
+            if scheme.get("scheme", "").lower() == "bearer":
+                applier = HttpBearerAuthProvider(bearer="")
+            else:
+                raise ConfigError(
+                    f"Dynamic token fetch is not supported for http/{scheme.get('scheme')} schemes. "
+                    "Use bearer or apiKey schemes, or the programmatic AuthProvider API."
+                )
+        elif scheme_type == "apiKey":
+            applier = ApiKeyAuthProvider(value="", name=scheme["name"], location=scheme["in"])
+        elif scheme_type in ("oauth2", "openIdConnect"):
+            applier = HttpBearerAuthProvider(bearer="")
+        else:
+            raise ConfigError(f"Dynamic token fetch is not supported for scheme type {scheme_type!r}.")
+        # Local import: `schemathesis.auths` imports Open API internals
+        from schemathesis.auths import CachingAuthProvider
+
+        return CachingAuthProvider(
+            DynamicTokenAuthProvider(
+                path=config.path,
+                method=config.method,
+                payload=config.payload,
+                payload_content_type=config.payload_content_type,
+                extract_from=config.extract_from,
+                extract_selector=config.extract_selector,
+                _applier=applier,
+            ),
+            retry_on=list(config.retry_on),
+        )
+
+    # Config validation rejects any other type
+    raise TypeError(f"Unknown auth config type: {type(config)}")  # pragma: no cover

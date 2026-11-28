@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import json
+from collections import Counter
+
+import jsonschema_rs
+import pytest
+from hypothesis import Phase
+
+import schemathesis
+from schemathesis.core.jsonschema import _is_valid_uuid
+from schemathesis.engine.events import ScenarioFinished
+from schemathesis.generation.meta import FuzzingPhaseData
+from test.apps.catalog.openapi import nested
+from test.utils import run_given
+
+
+@pytest.mark.snapshot(replace_invalid_component=True)
+def test_deep_leaf_bug_detected_via_negative_fuzzing(ctx, cli, snapshot_cli):
+    # Depth-3 `required` violation must reach the bug; at 50 examples a quarter of seeds never draw one.
+    api = ctx.openapi.apps.deep_leaf_bug()
+    assert (
+        cli.run(
+            api.schema_url,
+            "--mode=negative",
+            "--phases=fuzzing",
+            "--max-examples=300",
+            "--continue-on-failure",
+            "--no-shrink",
+            "--seed=0",
+        )
+        == snapshot_cli
+    )
+
+
+def test_negative_fuzzing_spreads_mutations_across_depths_and_operators(ctx):
+    # An early stop leaves too few mutations for every depth and for heterogeneous cases, so the whole budget runs.
+    api = ctx.openapi.apps.deep_leaf_bug()
+    schema = schemathesis.openapi.from_url(api.schema_url)
+    schema.config.seed = 42
+    schema.config.generation.update(modes=[schemathesis.GenerationMode.NEGATIVE])
+    schema.config.phases.examples.enabled = False
+    schema.config.phases.coverage.enabled = False
+    schema.config.phases.stateful.enabled = False
+    schema.config.update(continue_on_failure=True)
+    schema.config.phases.fuzzing.generation.update(max_examples=500)
+
+    per_depth: Counter[int] = Counter()
+    operator_sets: list[set[str]] = []
+    for event in schemathesis.engine.from_schema(schema).execute():
+        if not isinstance(event, ScenarioFinished):
+            continue
+        for case_node in event.recorder.cases.values():
+            case = case_node.value
+            if case.meta is None:
+                continue
+            data = case.meta.phase.data
+            if not isinstance(data, FuzzingPhaseData):
+                continue
+            for mutation in data.mutations:
+                per_depth[len(mutation.path)] += 1
+            operators = {mutation.operator for mutation in data.mutations}
+            if operators:
+                operator_sets.append(operators)
+
+    assert set(per_depth) >= {0, 1, 2, 3}, f"only saw depths {sorted(per_depth.items())}"
+    assert any(len(s) == 1 for s in operator_sets), "expected at least one homogeneous case"
+    assert any(len(s) > 1 for s in operator_sets), "expected at least one heterogeneous case"
+
+
+def test_value_channel_produces_format_uuid_near_miss(ctx):
+    # Few cases use the value channel and fewer of them pick `format: uuid`, hence 300 examples.
+    api = ctx.openapi.serve(nested.additional_properties_bug())
+    schema = schemathesis.openapi.from_url(api.schema_url)
+    schema.config.seed = 42
+    schema.config.generation.update(modes=[schemathesis.GenerationMode.NEGATIVE])
+    schema.config.phases.examples.enabled = False
+    schema.config.phases.coverage.enabled = False
+    schema.config.phases.stateful.enabled = False
+    schema.config.update(continue_on_failure=True)
+    schema.config.phases.fuzzing.generation.update(max_examples=300)
+    for _event in schemathesis.engine.from_schema(schema).execute():
+        pass
+
+    for request in api.requests:
+        if request.method != "POST":
+            continue
+        if not request.body:
+            continue
+        try:
+            body = json.loads(request.body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(body, dict):
+            continue
+        for value in body.values():
+            if isinstance(value, str) and len(value) == 36 and value.count("-") == 4 and not _is_valid_uuid(value):
+                return
+    pytest.fail("no uuid-shaped near-miss found across runner output")
+
+
+BODY_WITH_NO_ADDITIONAL_PROPERTIES = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["email"],
+    "properties": {"email": {"type": "string", "format": "email"}},
+}
+
+
+@pytest.mark.hypothesis_nested
+def test_additional_properties_negation_stays_invalid(ctx):
+    # GH-4332: negated `additionalProperties` loses its `properties` context; 500 examples as few draws pick this mix.
+    operation = ctx.openapi.load_operation(
+        "POST /reset",
+        {
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": BODY_WITH_NO_ADDITIONAL_PROPERTIES}},
+            },
+            "responses": {"200": {"description": "OK"}},
+        },
+    )
+    validator = jsonschema_rs.Draft4Validator(BODY_WITH_NO_ADDITIONAL_PROPERTIES, validate_formats=True)
+
+    @run_given(
+        case=operation.as_strategy(generation_mode=schemathesis.GenerationMode.NEGATIVE),
+        max_examples=500,
+        derandomize=True,
+        phases=[Phase.generate],
+    )
+    def test(case):
+        body = case.body
+        if not isinstance(body, (dict, list, str, int, float, bool)) and body is not None:
+            return
+        assert not validator.is_valid(body), f"False positive: body {body!r} is valid against the schema"
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [nested.header_constraint_bug, nested.one_of_branch_bug, nested.additional_properties_bug],
+    ids=["header_constraint_bug", "one_of_branch_bug", "additional_properties_bug"],
+)
+@pytest.mark.snapshot(replace_invalid_component=True)
+def test_secondary_planted_bug_detected(cli, ctx, snapshot_cli, factory):
+    api = ctx.openapi.serve(factory())
+    result = cli.run(
+        api.schema_url,
+        "--mode=negative",
+        "--phases=fuzzing",
+        "--max-examples=30",
+        "--continue-on-failure",
+        "--no-shrink",
+        "--seed=42",
+    )
+    assert result == snapshot_cli
+
+
+@pytest.mark.hypothesis_nested
+@pytest.mark.parametrize(
+    "body_schema",
+    [
+        pytest.param({"type": "array", "items": [{"type": "integer"}, {"type": "string"}]}, id="tuple-items"),
+        pytest.param({"type": "string", "not": {"maxLength": 2}}, id="not-with-type-specific-keyword"),
+        pytest.param(
+            {
+                "type": "object",
+                "patternProperties": {
+                    "^x": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}}
+                },
+            },
+            id="pattern-properties-with-sibling-leaves",
+        ),
+    ],
+)
+def test_negative_body_stays_invalid(ctx, body_schema):
+    operation = ctx.openapi.load_operation(
+        "POST /items",
+        {
+            "requestBody": {"required": True, "content": {"application/json": {"schema": body_schema}}},
+            "responses": {"200": {"description": "OK"}},
+        },
+    )
+    validator = jsonschema_rs.Draft4Validator(body_schema)
+
+    @run_given(
+        case=operation.as_strategy(generation_mode=schemathesis.GenerationMode.NEGATIVE),
+        max_examples=10,
+        derandomize=True,
+    )
+    def test(case):
+        if isinstance(case.body, bytes):
+            return
+        assert not validator.is_valid(case.body), f"False positive: body {case.body!r}"

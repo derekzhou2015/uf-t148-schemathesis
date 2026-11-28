@@ -1,0 +1,51 @@
+Exit code: 2
+---
+Stdout:
+Schemathesis dev
+━━━━━━━━━━━━━━━━
+
+ ✅  Loaded specification from api.binpb (in 0.00s)
+
+     Base URL:         grpc://127.0.0.1
+     Specification:    gRPC
+     Operations:       1 selected / 10 total
+
+ ⏭   Coverage (in 0.00s)
+
+     ⏭  1 skipped
+
+ ⏭   Fuzzing (in 0.00s)
+
+     ⏭  1 skipped
+
+=================================== WARNINGS ===================================
+
+Not served: 1 operation returned only statuses saying the server does not serve them, leaving them untested
+
+  - types.Types/Scalars
+
+💡 Point `--url` at the server that serves these operations, or exclude them from the run
+
+=================================== SUMMARY ====================================
+
+API Operations:
+  Selected: 1/10
+  Tested: 0
+  Skipped: 1
+    - Skipped after 10 consecutive `UNIMPLEMENTED` responses
+
+Test Phases:
+  ⏭  Examples (not supported)
+  ⏭  Coverage
+  ⏭  Fuzzing
+  ⏭  Stateful (not applicable)
+
+Warnings:
+  ⚠️ Not served: 1 operation returned only not-served statuses
+
+Test cases:
+  No test cases were generated
+
+Seed: 42
+
+===================== Every selected operation was skipped =====================

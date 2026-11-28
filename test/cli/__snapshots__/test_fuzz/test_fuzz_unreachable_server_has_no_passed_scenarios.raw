@@ -1,0 +1,49 @@
+Exit code: 1
+---
+Stdout:
+Schemathesis dev
+━━━━━━━━━━━━━━━━
+
+ ✅  Loaded specification from http://127.0.0.1/openapi.json (in 0.00s)
+
+ ⚠️  API capabilities: unknown, server unreachable
+
+ 🚫  Fuzzing (in 0.00s)
+
+     🚫 N errors
+
+==================================== ERRORS ====================================
+_______________________________ GET /api/success _______________________________
+Network Error
+
+Connection failed
+
+    Failed to establish a new connection: [Error NUM] Connection refused
+
+Reproduce with:
+
+    curl -X GET -H 'Authorization: [Filtered]' http://%5BFiltered%5D@127.0.0.1:1/api/api/success
+
+Tip: Check that the API is running and reachable at `http://[Filtered]@127.0.0.1:1`.
+
+Need more help?
+    Join our Discord server: https://discord.gg/R9ASRAmHnA
+
+=================================== SUMMARY ====================================
+
+API Operations:
+  Selected: 1/1
+  Tested: N
+  Errored: 1
+
+Stop reason: Completed
+
+Errors:
+  🚫 Network Error: 1
+
+Test cases:
+  N generated
+
+Seed: 42
+
+=============================== 1 error in 1.00s ===============================

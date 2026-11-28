@@ -1,0 +1,70 @@
+Exit code: 1
+---
+Stdout:
+Schemathesis dev
+━━━━━━━━━━━━━━━━
+
+ ✅  Loaded specification from http://127.0.0.1/openapi.json (in 0.00s)
+
+     Base URL:         http://127.0.0.1/
+     Specification:    Open API 3.0.0
+     Operations:       2 selected / 2 total
+
+ ✅  API capabilities:
+
+     Supports NULL byte in headers:                            ✓
+     Accepts backslash and control characters in URL paths:    ✓
+
+ 🚫  Fuzzing (in 0.00s)
+
+     🚫 1 error  ⏭  1 skipped  🚫 server stopped responding
+
+==================================== ERRORS ====================================
+__________________________________ GET /kill ___________________________________
+Network Error
+
+Connection failed
+
+    Connection aborted. Remote end closed connection without response
+
+Reproduce with:
+
+    <PLACEHOLDER>
+____________________________________ Server ____________________________________
+Server Unavailable
+
+http://127.0.0.1 stopped responding. Last requests before it went away:
+
+    <PLACEHOLDER>
+
+    <PLACEHOLDER>
+
+    <PLACEHOLDER>
+
+Need more help?
+    Join our Discord server: https://discord.gg/R9ASRAmHnA
+
+=================================== SUMMARY ====================================
+
+API Operations:
+  Selected: 2/2
+  Tested: 1
+  Skipped: 1
+    - Server stopped responding
+
+Test Phases:
+  ⏭  Examples (disabled)
+  ⏭  Coverage (disabled)
+  🚫 Fuzzing
+  ⏭  Stateful (disabled)
+
+Errors:
+  🚫 Network Error: 1
+  🚫 Server Unavailable: 1
+
+Test cases:
+  N generated, N passed
+
+Seed: 42
+
+============================== 2 errors in 1.00s ===============================

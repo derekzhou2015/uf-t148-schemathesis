@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
+
+from packaging import version
+
+from schemathesis.core import string_to_boolean
+from schemathesis.core.errors import InvalidSchema
+from schemathesis.core.jsonschema import BUNDLE_STORAGE_KEY, make_validator, resolve_bundled_ref
+from schemathesis.core.jsonschema.types import ALL_TYPES, JsonSchema, get_type, to_json_type_name
+
+if TYPE_CHECKING:
+    from schemathesis.core.parameters import ParameterLocation
+    from schemathesis.schemas import APIOperation
+
+_NUMERIC_PREFIX = re.compile(r"\d+(?:\.\d+)*")
+_PATH_PARAMETER = re.compile(r"\{([^{}]+)\}")
+# Sorts below every known spec version, so unrecognized values fall back to the oldest handling.
+_UNKNOWN_VERSION = version.parse("0")
+
+
+def parse_spec_version(value: str) -> version.Version:
+    """Parse the numeric part of a spec version, ignoring any suffix the spec allows."""
+    match = _NUMERIC_PREFIX.match(value)
+    if match is None:
+        return _UNKNOWN_VERSION
+    return version.parse(match.group())
+
+
+def parameter_types(schema: JsonSchema) -> list[str]:
+    """Types a parameter schema admits, reading wrappers like `nullable` and references into its bundle through."""
+    if isinstance(schema, dict) and "type" not in schema:
+        return _admitted_types(schema, schema.get(BUNDLE_STORAGE_KEY), frozenset())
+    return get_type(schema)
+
+
+def _admitted_types(schema: JsonSchema, bundled: object, references: frozenset[str]) -> list[str]:
+    if isinstance(schema, dict) and "type" not in schema:
+        if "enum" in schema:
+            return [to_json_type_name(value) for value in schema["enum"]]
+        if "const" in schema:
+            return [to_json_type_name(schema["const"])]
+        reference = schema.get("$ref")
+        # A reference seen before is a cycle, which admits whatever the schema says beside it.
+        if isinstance(reference, str) and reference not in references:
+            target = resolve_bundled_ref(schema, bundled)
+            if target is not schema:
+                return _admitted_types(target, bundled, references | {reference})
+        branches = [*schema.get("anyOf", []), *schema.get("oneOf", [])]
+        if branches:
+            return [name for branch in branches for name in _admitted_types(branch, bundled, references)]
+        all_of = schema.get("allOf", [])
+        if all_of:
+            # A value matches every branch, so only the types all of them admit remain; numbers include integers.
+            remaining = ALL_TYPES
+            for branch in all_of:
+                types = _admitted_types(branch, bundled, references)
+                remaining = [name for name in remaining if name in types or (name == "integer" and "number" in types)]
+            return remaining
+    return get_type(schema)
+
+
+def coerce_wire_string(value: str, expected_types: list[str]) -> int | float | bool | None:
+    """Coerce `value` to a numeric or boolean type in `expected_types`, or `None` if it parses as none."""
+    # Python's number parsing also accepts `1_0`, ` 5`, or non-ASCII digits, which servers do not.
+    if not value.isascii() or "_" in value or value != value.strip():
+        return None
+    if "integer" in expected_types:
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            pass
+    if "number" in expected_types:
+        try:
+            return float(value)
+        except (ValueError, TypeError):
+            pass
+    if "boolean" in expected_types:
+        # Spellings such as `0`, `yes`, or `True` are read as booleans by most frameworks.
+        coerced = string_to_boolean(value)
+        if isinstance(coerced, bool):
+            return coerced
+    return None
+
+
+def read_from_wire(operation: APIOperation, location: ParameterLocation, value: Mapping[str, Any]) -> dict[str, Any]:
+    """Parameter values as a server parses them from text, e.g. `"5"` for an integer parameter as `5`."""
+    container = operation.get_parameter_set(location)
+    parsed = dict(value)
+    for name, item in value.items():
+        parameter = container.get(name)
+        if parameter is None or not isinstance(item, str):
+            continue
+        coerced = coerce_wire_string(item, parameter_types(parameter.validation_schema))
+        if coerced is not None:
+            parsed[name] = coerced
+    return parsed
+
+
+def numeric_wire_value_is_valid(coerced: int | float | list[int | float], is_valid: Callable[[object], bool]) -> bool:
+    # Values like `nan` or `1e400` parse as non-finite floats that servers may read as numbers.
+    values = coerced if isinstance(coerced, list) else [coerced]
+    return any(isinstance(value, float) and not math.isfinite(value) for value in values) or is_valid(coerced)
+
+
+def reads_as_null(text: str, is_valid: Callable[[object], bool]) -> bool:
+    """Frameworks read the text `null` or a blank one into a nullable parameter as null."""
+    return (text.lower() == "null" or not text.strip()) and is_valid(None)
+
+
+def sent_text_is_valid(text: str, is_valid: Callable[[object], bool], expected_types: list[str]) -> bool:
+    """Whether a server reading `text` off the wire gets a value `is_valid` accepts."""
+    if is_valid(text) or reads_as_null(text, is_valid):
+        return True
+    coerced = coerce_wire_string(text, expected_types)
+    return coerced is not None and numeric_wire_value_is_valid(coerced, is_valid)
+
+
+@dataclass(frozen=True)
+class PathTemplate:
+    """A templated path and a pattern that matches the concrete paths it routes."""
+
+    path: str
+    pattern: re.Pattern[str]
+    names: tuple[str, ...]
+
+
+def compile_path_template(path: str) -> PathTemplate:
+    # `re.split` with a capturing group alternates literal text and parameter names.
+    parts = _PATH_PARAMETER.split(path)
+    pattern = "".join(re.escape(part) if index % 2 == 0 else "([^/]+)" for index, part in enumerate(parts))
+    return PathTemplate(path=path, pattern=re.compile(pattern), names=tuple(parts[1::2]))
+
+
+def declared_methods(operation: APIOperation, sent_path: str) -> set[str]:
+    """Lowercase methods the schema routes to the sent URL, including through templated sibling paths."""
+    schema = operation.schema
+    methods = {method.lower() for method in schema[operation.path]}
+    for template in schema.path_templates:
+        if template.path == operation.path:
+            continue
+        match = template.pattern.fullmatch(sent_path)
+        if match is None:
+            continue
+        # Routers decode path segments before handing them to the handler.
+        values = {name: unquote(value) for name, value in zip(template.names, match.groups(), strict=True)}
+        path_item = schema[template.path]
+        for method in path_item:
+            if method.lower() in methods:
+                continue
+            try:
+                sibling = path_item[method]
+            except InvalidSchema:
+                continue
+            if _segments_fit_parameters(sibling, values):
+                methods.add(method.lower())
+    return methods
+
+
+def _segments_fit_parameters(operation: APIOperation, values: dict[str, str]) -> bool:
+    # A segment the parameter schema rejects may still be routed elsewhere, so the method stays undeclared.
+    for parameter in operation.path_parameters:
+        value = values.get(parameter.name)
+        if value is None:
+            continue
+        schema = parameter.validation_schema
+        validator = make_validator(schema, parameter.adapter.jsonschema_validator_cls)
+        if not sent_text_is_valid(value, validator.is_valid, parameter_types(schema)):
+            return False
+    return True

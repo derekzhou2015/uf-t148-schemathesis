@@ -1,0 +1,2 @@
+Error in [dictionaries.x] section:
+  `values`, `from-file` and `from-operation` are mutually exclusive - pick one.

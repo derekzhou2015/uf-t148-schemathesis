@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+from typing import Any
+
+import click
+
+from schemathesis.checks import load_all_checks
+from schemathesis.cli.commands._options import apply_project_options, apply_report_options, build_filter_set
+from schemathesis.cli.commands.run.filters import with_filters
+from schemathesis.cli.constants import COLOR_OPTIONS_INVALID_USAGE_MESSAGE
+from schemathesis.cli.core import ensure_color, resolve_color
+from schemathesis.cli.ext.groups import group, grouped_option
+from schemathesis.cli.options import (
+    APP,
+    AUTH,
+    AUTH_WFC,
+    AUTH_WFC_USER,
+    BASE_URL,
+    CHECKS_OPTION,
+    CONTINUE_ON_FAILURE,
+    EXCLUDE_BY,
+    EXCLUDE_CHECKS,
+    EXCLUDE_DEPRECATED,
+    FORCE_COLOR,
+    GENERATION_ALLOW_X00,
+    GENERATION_CODEC,
+    GENERATION_DATABASE,
+    GENERATION_DETERMINISTIC,
+    GENERATION_GRAPHQL_ALLOW_NULL,
+    GENERATION_MAXIMIZE,
+    GENERATION_MODE,
+    GENERATION_SEED,
+    GENERATION_UNIQUE_INPUTS,
+    GENERATION_WITH_SECURITY_PARAMETERS,
+    HEADER,
+    INCLUDE_BY,
+    LOCATION,
+    MAX_FAILURES,
+    MAX_REDIRECTS,
+    MAX_RESPONSE_TIME,
+    NO_COLOR,
+    OUTPUT_SANITIZE,
+    OUTPUT_TRUNCATE,
+    PROXY,
+    RATE_LIMIT,
+    REPORT,
+    REPORT_ALLURE_PATH,
+    REPORT_DIR,
+    REPORT_HAR_PATH,
+    REPORT_HTML_PATH,
+    REPORT_JSON_PATH,
+    REPORT_JUNIT_PATH,
+    REPORT_NDJSON_PATH,
+    REPORT_PRESERVE_BYTES,
+    REPORT_PYTEST_PATH,
+    REPORT_VCR_PATH,
+    REPORT_WFC_PATH,
+    REQUEST_CERT,
+    REQUEST_CERT_KEY,
+    REQUEST_RETRIES,
+    REQUEST_TIMEOUT,
+    SUPPRESS_HEALTH_CHECK,
+    TLS_VERIFY,
+    WAIT_FOR_SCHEMA,
+    WARNINGS,
+    WORKERS,
+)
+from schemathesis.cli.validation import validate_auth_overlap, validate_wfc_user
+from schemathesis.config import (
+    FuzzConfig,
+    HealthCheck,
+    SchemathesisConfig,
+    SchemathesisWarning,
+)
+from schemathesis.core.app_output import hidden_application_output
+from schemathesis.generation import GenerationMode
+from schemathesis.generation.metrics import MetricFunction
+
+load_all_checks()
+
+
+@click.argument(*LOCATION.args, **LOCATION.kwargs)
+@group("Options")
+@grouped_option(*BASE_URL.args, **BASE_URL.kwargs)
+@grouped_option(*WORKERS.args, **WORKERS.kwargs)
+@grouped_option(
+    "--max-time",
+    "max_time",
+    help="Stop fuzzing after this many seconds",
+    type=int,
+    default=None,
+    metavar="SECONDS",
+)
+@grouped_option(*SUPPRESS_HEALTH_CHECK.args, **SUPPRESS_HEALTH_CHECK.kwargs)
+@grouped_option(*WAIT_FOR_SCHEMA.args, **WAIT_FOR_SCHEMA.kwargs)
+@grouped_option(*APP.args, **APP.kwargs)
+@grouped_option(*WARNINGS.args, **WARNINGS.kwargs)
+@group("API validation options")
+@grouped_option(*CHECKS_OPTION.args, **CHECKS_OPTION.kwargs)
+@grouped_option(*EXCLUDE_CHECKS.args, **EXCLUDE_CHECKS.kwargs)
+@grouped_option(*MAX_FAILURES.args, **MAX_FAILURES.kwargs)
+@grouped_option(*CONTINUE_ON_FAILURE.args, **CONTINUE_ON_FAILURE.kwargs)
+@grouped_option(*MAX_RESPONSE_TIME.args, **MAX_RESPONSE_TIME.kwargs)
+@group(
+    "Filtering options",
+    description=(
+        "Filter operations by path, method, name, tag, or operation-id using:\n\n"
+        "--include-TYPE VALUE          Match operations with exact VALUE\n"
+        "--include-TYPE-regex PATTERN  Match operations using regular expression\n"
+        "--exclude-TYPE VALUE          Exclude operations with exact VALUE\n"
+        "--exclude-TYPE-regex PATTERN  Exclude operations using regular expression"
+    ),
+)
+@with_filters
+@grouped_option(*INCLUDE_BY.args, **INCLUDE_BY.kwargs)
+@grouped_option(*EXCLUDE_BY.args, **EXCLUDE_BY.kwargs)
+@grouped_option(*EXCLUDE_DEPRECATED.args, **EXCLUDE_DEPRECATED.kwargs)
+@group("Network requests options")
+@grouped_option(*HEADER.args, **HEADER.kwargs)
+@grouped_option(*AUTH.args, **AUTH.kwargs)
+@grouped_option(*AUTH_WFC.args, **AUTH_WFC.kwargs)
+@grouped_option(*AUTH_WFC_USER.args, **AUTH_WFC_USER.kwargs)
+@grouped_option(*PROXY.args, **PROXY.kwargs)
+@grouped_option(*TLS_VERIFY.args, **TLS_VERIFY.kwargs)
+@grouped_option(*RATE_LIMIT.args, **RATE_LIMIT.kwargs)
+@grouped_option(*MAX_REDIRECTS.args, **MAX_REDIRECTS.kwargs)
+@grouped_option(*REQUEST_TIMEOUT.args, **REQUEST_TIMEOUT.kwargs)
+@grouped_option(*REQUEST_RETRIES.args, **REQUEST_RETRIES.kwargs)
+@grouped_option(*REQUEST_CERT.args, **REQUEST_CERT.kwargs)
+@grouped_option(*REQUEST_CERT_KEY.args, **REQUEST_CERT_KEY.kwargs)
+@group("Output options")
+@grouped_option(*REPORT.args, **REPORT.kwargs)
+@grouped_option(*REPORT_DIR.args, **REPORT_DIR.kwargs)
+@grouped_option(*REPORT_JUNIT_PATH.args, **REPORT_JUNIT_PATH.kwargs)
+@grouped_option(*REPORT_VCR_PATH.args, **REPORT_VCR_PATH.kwargs)
+@grouped_option(*REPORT_HAR_PATH.args, **REPORT_HAR_PATH.kwargs)
+@grouped_option(*REPORT_NDJSON_PATH.args, **REPORT_NDJSON_PATH.kwargs)
+@grouped_option(*REPORT_JSON_PATH.args, **REPORT_JSON_PATH.kwargs)
+@grouped_option(*REPORT_WFC_PATH.args, **REPORT_WFC_PATH.kwargs)
+@grouped_option(*REPORT_PYTEST_PATH.args, **REPORT_PYTEST_PATH.kwargs)
+@grouped_option(*REPORT_ALLURE_PATH.args, **REPORT_ALLURE_PATH.kwargs)
+@grouped_option(*REPORT_HTML_PATH.args, **REPORT_HTML_PATH.kwargs)
+@grouped_option(*REPORT_PRESERVE_BYTES.args, **REPORT_PRESERVE_BYTES.kwargs)
+@grouped_option(*OUTPUT_SANITIZE.args, **OUTPUT_SANITIZE.kwargs)
+@grouped_option(*OUTPUT_TRUNCATE.args, **OUTPUT_TRUNCATE.kwargs)
+@group("Data generation options")
+@grouped_option(*GENERATION_MODE.args, **GENERATION_MODE.kwargs)
+@grouped_option(*GENERATION_SEED.args, **GENERATION_SEED.kwargs)
+@grouped_option(*GENERATION_DETERMINISTIC.args, **GENERATION_DETERMINISTIC.kwargs)
+@grouped_option(*GENERATION_ALLOW_X00.args, **GENERATION_ALLOW_X00.kwargs)
+@grouped_option(*GENERATION_CODEC.args, **GENERATION_CODEC.kwargs)
+@grouped_option(*GENERATION_MAXIMIZE.args, **GENERATION_MAXIMIZE.kwargs)
+@grouped_option(*GENERATION_WITH_SECURITY_PARAMETERS.args, **GENERATION_WITH_SECURITY_PARAMETERS.kwargs)
+@grouped_option(*GENERATION_GRAPHQL_ALLOW_NULL.args, **GENERATION_GRAPHQL_ALLOW_NULL.kwargs)
+@grouped_option(*GENERATION_DATABASE.args, **GENERATION_DATABASE.kwargs)
+@grouped_option(*GENERATION_UNIQUE_INPUTS.args, **GENERATION_UNIQUE_INPUTS.kwargs)
+@group("Global options")
+@grouped_option(*NO_COLOR.args, **NO_COLOR.kwargs)
+@grouped_option(*FORCE_COLOR.args, **FORCE_COLOR.kwargs)
+@click.pass_context
+def fuzz(
+    ctx: click.Context,
+    *,
+    location: str,
+    auth: tuple[str, str] | None,
+    auth_wfc: str | None = None,
+    auth_wfc_user: str | None = None,
+    headers: dict[str, str],
+    included_check_names: list[str] | None,
+    excluded_check_names: list[str] | None,
+    max_response_time: float | None = None,
+    max_time: int | None = None,
+    max_failures: int | None = None,
+    continue_on_failure: bool | None = None,
+    workers: int | None = None,
+    base_url: str | None,
+    wait_for_schema: float | None = None,
+    app: str | None = None,
+    suppress_health_check: list[HealthCheck] | None,
+    warnings: bool | list[SchemathesisWarning] | None,
+    rate_limit: str | None = None,
+    max_redirects: int | None = None,
+    request_timeout: int | None = None,
+    request_retries: int | None = None,
+    request_tls_verify: bool | None = None,
+    request_cert: str | None = None,
+    request_cert_key: str | None = None,
+    request_proxy: str | None = None,
+    output_sanitize: bool | None = None,
+    output_truncate: bool | None = None,
+    generation_modes: list[GenerationMode] | None,
+    generation_seed: int | None = None,
+    generation_maximize: list[MetricFunction] | None,
+    generation_deterministic: bool | None = None,
+    generation_database: str | None = None,
+    generation_unique_inputs: bool | None = None,
+    generation_allow_x00: bool | None = None,
+    generation_graphql_allow_null: bool | None = None,
+    generation_with_security_parameters: bool | None = None,
+    generation_codec: str | None = None,
+    force_color: bool = False,
+    no_color: bool = False,
+    **__kwargs: Any,
+) -> None:
+    """Continuously fuzz your API with multi-step operation sequences.
+
+    Validates every response. Stops at the first failure, at --max-time, or on interrupt;
+    with --continue-on-failure, it keeps fuzzing until --max-failures failures.
+
+    \b
+    LOCATION can be:
+        - Local file: ./openapi.json, ./schema.yaml, ./schema.graphql
+        - OpenAPI URL: https://api.example.com/openapi.json
+        - GraphQL URL: https://api.example.com/graphql/
+        - gRPC target: grpc://localhost:50051
+    """  # noqa: D301
+    if no_color and force_color:
+        raise click.UsageError(COLOR_OPTIONS_INVALID_USAGE_MESSAGE)
+
+    config: SchemathesisConfig = ctx.obj
+
+    color = resolve_color(force_color, no_color, config.color)
+    ensure_color(ctx, color)
+
+    validate_auth_overlap(auth, headers)
+    validate_wfc_user(config, auth_wfc, auth_wfc_user)
+
+    config.update(
+        color=color,
+        suppress_health_check=suppress_health_check,
+        seed=generation_seed,
+        wait_for_schema=wait_for_schema,
+        app=app,
+        max_failures=max_failures,
+    )
+    if config.app is not None:
+        ctx.with_resource(hidden_application_output())
+    config.output.sanitization.update(enabled=output_sanitize)
+    config.output.truncation.update(enabled=output_truncate)
+    apply_report_options(config.reports, ctx.params)
+    apply_project_options(config.projects.override, ctx.params)
+    filter_set = build_filter_set(ctx.params)
+    config.projects.override.checks.update(
+        included_check_names=included_check_names,
+        excluded_check_names=excluded_check_names,
+        max_response_time=max_response_time,
+    )
+    config.projects.override.generation.update(
+        modes=generation_modes,
+        maximize=generation_maximize,
+        deterministic=generation_deterministic,
+        database=generation_database,
+        unique_inputs=generation_unique_inputs,
+        allow_x00=generation_allow_x00,
+        graphql_allow_null=generation_graphql_allow_null,
+        with_security_parameters=generation_with_security_parameters,
+        codec=generation_codec,
+    )
+
+    project = config.projects.get_default()
+    # `[fuzz] max-time` narrows the budget for this command; the root key applies to both commands.
+    configured = project.fuzz.max_time if project.fuzz.max_time is not None else project.max_time
+    fuzz_config = FuzzConfig(max_time=max_time if max_time is not None else configured)
+
+    from schemathesis.cli.commands.fuzz import executor
+
+    executor.execute(
+        location=location,
+        filter_set=filter_set,
+        config=config.projects.get_default(),
+        fuzz_config=fuzz_config,
+        args=ctx.args,
+        params=ctx.params,
+    )

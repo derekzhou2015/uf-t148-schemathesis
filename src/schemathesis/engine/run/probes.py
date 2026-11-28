@@ -1,0 +1,184 @@
+"""Detect inputs, e.g. NULL bytes in headers, the server rejects before the app sees them, to avoid false positives."""
+
+from __future__ import annotations
+
+import enum
+import warnings
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from schemathesis.core import SpecificationFeature
+from schemathesis.core.errors import is_read_timeout
+from schemathesis.core.transport import DEFAULT_RESPONSE_TIMEOUT, USER_AGENT
+from schemathesis.engine.errors import never_reached_server
+from schemathesis.transport.prepare import get_default_headers
+
+if TYPE_CHECKING:
+    import requests
+
+    from schemathesis.core.spec import SchemaMetadata
+    from schemathesis.engine.context import EngineContext
+
+
+def probe(ctx: EngineContext) -> list[ProbeRun]:
+    """Discover capabilities of the tested app and adapt generation to the ones it lacks."""
+    probes = run(ctx)
+    for result in probes:
+        if isinstance(result.probe, NullByteInHeader) and result.is_failure:
+            ctx.schema.adapt_to_null_byte_in_header_failure()
+        elif isinstance(result.probe, UnsafePathDecoder) and result.is_failure:
+            ctx.schema.adapt_to_path_decoder_rejection()
+    return probes
+
+
+def run(ctx: EngineContext) -> list[ProbeRun]:
+    if not ctx.schema.specification.supports_feature(SpecificationFeature.HTTP_PROBES):
+        return []
+    return [send(probe(), ctx) for probe in PROBES]
+
+
+HEADER_NAME = "X-Schemathesis-Probe"
+
+
+@dataclass(slots=True)
+class Probe:
+    name: str
+
+    def prepare_request(
+        self, session: requests.Session, request: requests.Request, schema: SchemaMetadata
+    ) -> requests.PreparedRequest:
+        raise NotImplementedError
+
+    def analyze_response(self, response: requests.Response) -> ProbeOutcome:
+        raise NotImplementedError
+
+
+class ProbeOutcome(enum.StrEnum):
+    # Capability is supported
+    SUCCESS = "success"
+    # Capability is not supported
+    FAILURE = "failure"
+    # Probe is not applicable
+    SKIP = "skip"
+
+
+@dataclass(slots=True)
+class ProbeRun:
+    probe: Probe
+    outcome: ProbeOutcome
+    request: requests.PreparedRequest | None
+    response: requests.Response | None
+    error: Exception | None
+
+    def __init__(
+        self,
+        probe: Probe,
+        outcome: ProbeOutcome,
+        request: requests.PreparedRequest | None = None,
+        response: requests.Response | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.probe = probe
+        self.outcome = outcome
+        self.request = request
+        self.response = response
+        self.error = error
+
+    @property
+    def is_failure(self) -> bool:
+        return self.outcome == ProbeOutcome.FAILURE
+
+
+@dataclass
+class NullByteInHeader(Probe):
+    """Support NULL bytes in headers."""
+
+    __slots__ = ("name",)
+
+    def __init__(self) -> None:
+        self.name = "Supports NULL byte in headers"
+
+    def prepare_request(
+        self, session: requests.Session, request: requests.Request, schema: SchemaMetadata
+    ) -> requests.PreparedRequest:
+        request.method = "GET"
+        request.url = schema.get_base_url()
+        request.headers = {"X-Schemathesis-Probe-Null": "\x00"}
+        return session.prepare_request(request)
+
+    def analyze_response(self, response: requests.Response) -> ProbeOutcome:
+        if response.status_code == 400:
+            return ProbeOutcome.FAILURE
+        return ProbeOutcome.SUCCESS
+
+
+# Backslash, ESC and control characters that strict URL decoders (Tomcat, common WAFs) reject before routing.
+# A 400 with an empty body means the app never saw the request.
+_UNSAFE_PATH_PROBE_SUFFIX = "schemathesis-probe%5C%1B%01"
+
+
+@dataclass
+class UnsafePathDecoder(Probe):
+    """Reject backslash and control characters in URL paths before routing."""
+
+    __slots__ = ("name",)
+
+    def __init__(self) -> None:
+        self.name = "Accepts backslash and control characters in URL paths"
+
+    def prepare_request(
+        self, session: requests.Session, request: requests.Request, schema: SchemaMetadata
+    ) -> requests.PreparedRequest:
+        base_url = schema.get_base_url()
+        request.method = "GET"
+        separator = "" if base_url.endswith("/") else "/"
+        request.url = f"{base_url}{separator}{_UNSAFE_PATH_PROBE_SUFFIX}"
+        return session.prepare_request(request)
+
+    def analyze_response(self, response: requests.Response) -> ProbeOutcome:
+        if response.status_code == 400 and _is_path_decoder_rejection_body(response.content):
+            return ProbeOutcome.FAILURE
+        return ProbeOutcome.SUCCESS
+
+
+# Tomcat's URI parser rejects unsafe percent-encodings with a default HTML error page; match its title.
+_TOMCAT_400_TITLE = b"<title>HTTP Status 400 \xe2\x80\x93 Bad Request</title>"
+
+
+def _is_path_decoder_rejection_body(content: bytes) -> bool:
+    return not content or _TOMCAT_400_TITLE in content
+
+
+PROBES = (NullByteInHeader, UnsafePathDecoder)
+
+
+def send(probe: Probe, ctx: EngineContext) -> ProbeRun:
+    from requests import PreparedRequest, Request, RequestException
+    from requests.exceptions import MissingSchema
+    from urllib3.exceptions import InsecureRequestWarning
+
+    from schemathesis.engine.context import make_session
+
+    session = make_session(ctx.config)
+    try:
+        request = probe.prepare_request(session, Request(), ctx.schema)
+        request.headers[HEADER_NAME] = probe.name
+        request.headers["User-Agent"] = USER_AGENT
+        for header, value in get_default_headers().items():
+            request.headers.setdefault(header, value)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", InsecureRequestWarning)
+            response = session.send(request, timeout=ctx.config.request_timeout or DEFAULT_RESPONSE_TIMEOUT)
+    except MissingSchema:
+        # In-process ASGI/WSGI apps have local URLs, which probes do not support
+        return ProbeRun(probe, ProbeOutcome.SKIP, None, None, None)
+    except RequestException as exc:
+        req = exc.request if isinstance(exc.request, PreparedRequest) else None
+        # A slow or unreachable server says nothing about the capability; other network errors mean it was rejected
+        inconclusive = is_read_timeout(exc) or never_reached_server(exc)
+        outcome = ProbeOutcome.SKIP if inconclusive else ProbeOutcome.FAILURE
+        return ProbeRun(probe, outcome, req, None, exc)
+    finally:
+        session.close()
+    result_type = probe.analyze_response(response)
+    return ProbeRun(probe, result_type, request, response)
